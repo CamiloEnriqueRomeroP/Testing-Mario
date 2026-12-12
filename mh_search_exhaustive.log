@@ -1,0 +1,129 @@
+====================================================================================================
+BUSQUEDA METAHEURISTICA DE ESPECIFICACIONES NB2 - WASHINGTON EX16-3 (TEST_MARIO.PY)
+====================================================================================================
+Datos: n = 273 segmentos, rutas = 27, Halton draws = 1000, seed = 28
+Regla de significancia: p < 0.05 (Z); parametros exentos: ninguno
+Pools: upper = ('GBRPM',); lower = ('SLOPE', 'TRUCK', 'INTPM', 'LOWPRE'); mundlak = ('TRUCK',)
+Criterio de borde: sigma < 1e-4 => estimado como 0, p no definido, no significativo.
+Cache: mh_search_output/mh_search_cache.pkl
+====================================================================================================
+
+>>> Modelos canonicos de referencia (TEST_Mario.py):
+CANON FLAT (canonico)                                          k= 8 lnL=  -913.9546 BIC=   1872.78 sig=5/8 conv=1 feas=0 (cached)
+CANON HIER (canonico)                                          k= 8 lnL=  -913.4697 BIC=   1871.82 sig=5/8 conv=1 feas=0 (cached)
+CANON RE (canonico)                                            k=10 lnL=  -905.4577 BIC=   1867.01 sig=9/10 conv=1 feas=0 (cached)
+CANON RE_ELAST (canonico)                                      k= 9 lnL=  -905.4962 BIC=   1861.48 sig=9/9 conv=1 feas=1 (cached)
+CANON RE_BASE (canonico)                                       k= 9 lnL=  -905.9971 BIC=   1862.48 sig=9/9 conv=1 feas=1 (cached)
+
+>>> Simulated Annealing: 40 iteraciones x 2 reinicios, T0 = 20.0, cooling = 0.95
+INIT HIER (canonico)                                          k= 8 lnL=  -913.4697 BIC=   1871.82 sig=5/8 conv=1 feas=0 (cached)
+ it1 HIER {GBRPM} / {INTPM+LOWPRE+SLOPE+TRUCK+TRUCK_ROUTE} [mundlak] k= 9 lnL=  -908.5757 BIC=   1867.64 sig=4/9 conv=1 feas=0 (cached)
+ it2 FLAT {GBRPM} / {INTPM+LOWPRE+SLOPE+TRUCK}                k= 8 lnL=  -913.9546 BIC=   1872.78 sig=5/8 conv=1 feas=0 (cached)
+ it3 FLAT {∅} / {INTPM+LOWPRE+SLOPE+TRUCK}                    k= 7 lnL=  -917.2384 BIC=   1873.74 sig=7/7 conv=1 feas=1 (cached)
+ it4 FLAT {GBRPM} / {LOWPRE+TRUCK_ROUTE} [mundlak]            k= 6 lnL=  -928.0852 BIC=   1889.83 sig=5/6 conv=1 feas=0 (cached)
+ it5 HIER[both] {∅} / {INTPM+LOWPRE+SLOPE+TRUCK}              k= 9 lnL=  -909.4081 BIC=   1869.30 sig=8/9 conv=1 feas=0 (cached)
+ it6 FLAT {∅} / {INTPM+SLOPE+TRUCK}                           k= 6 lnL=  -923.0218 BIC=   1879.70 sig=5/6 conv=1 feas=0 (cached)
+ it7 FLAT {GBRPM} / {INTPM+LOWPRE+SLOPE+TRUCK}                k= 8 lnL=  -913.9546 BIC=   1872.78 sig=5/8 conv=1 feas=0 (cached)
+ it8 FLAT {∅} / {INTPM+LOWPRE+SLOPE+TRUCK+TRUCK_ROUTE} [mundlak] k= 8 lnL=  -913.4687 BIC=   1871.81 sig=6/8 conv=1 feas=0 (cached)
+ it9 FLAT {∅} / {INTPM+SLOPE+TRUCK}                           k= 6 lnL=  -923.0218 BIC=   1879.70 sig=5/6 conv=1 feas=0 (cached)
+it10 FLAT {∅} / {INTPM+LOWPRE+SLOPE+TRUCK+TRUCK_ROUTE} [mundlak] k= 8 lnL=  -913.4687 BIC=   1871.81 sig=6/8 conv=1 feas=0 (cached)
+it11 HIER[both] {∅} / {INTPM+LOWPRE+SLOPE+TRUCK}              k= 9 lnL=  -909.4081 BIC=   1869.30 sig=8/9 conv=1 feas=0 (cached)
+it12 HIER[both] {∅} / {INTPM+LOWPRE+SLOPE+TRUCK}              k= 9 lnL=  -909.4081 BIC=   1869.30 sig=8/9 conv=1 feas=0 (cached)
+it13 FLAT {∅} / {INTPM+LOWPRE+SLOPE+TRUCK+TRUCK_ROUTE} [mundlak] k= 8 lnL=  -913.4687 BIC=   1871.81 sig=6/8 conv=1 feas=0 (cached)
+it14 FLAT {∅} / {INTPM+LOWPRE+SLOPE+TRUCK+TRUCK_ROUTE} [mundlak] k= 8 lnL=  -913.4687 BIC=   1871.81 sig=6/8 conv=1 feas=0 (cached)
+it15 FLAT {∅} / {INTPM+LOWPRE+TRUCK}                          k= 6 lnL=  -921.5453 BIC=   1876.75 sig=5/6 conv=1 feas=0 (cached)
+it16 FLAT {∅} / {INTPM+LOWPRE+SLOPE+TRUCK}                    k= 7 lnL=  -917.2384 BIC=   1873.74 sig=7/7 conv=1 feas=1 (cached)
+it17 FLAT {∅} / {LOWPRE+TRUCK_ROUTE} [mundlak]                k= 5 lnL=  -935.8324 BIC=   1899.71 sig=4/5 conv=1 feas=0 (cached)
+it18 FLAT {∅} / {INTPM+LOWPRE+SLOPE+TRUCK+TRUCK_ROUTE} [mundlak] k= 8 lnL=  -913.4687 BIC=   1871.81 sig=6/8 conv=1 feas=0 (cached)
+it19 FLAT {LNLENGTH} / {INTPM+LOWPRE+SLOPE+TRUCK} [len]       k= 8 lnL=  -917.0424 BIC=   1878.96 sig=8/8 conv=1 feas=1 (cached)
+it20 FLAT {∅} / {INTPM+LOWPRE+SLOPE+TRUCK+TRUCK_ROUTE} [mundlak] k= 8 lnL=  -913.4687 BIC=   1871.81 sig=6/8 conv=1 feas=0 (cached)
+it21 FLAT {∅} / {INTPM+LOWPRE+SLOPE+TRUCK+TRUCK_ROUTE} [mundlak] k= 8 lnL=  -913.4687 BIC=   1871.81 sig=6/8 conv=1 feas=0 (cached)
+it22 HIER[both] {∅} / {INTPM+LOWPRE+SLOPE+TRUCK}              k= 9 lnL=  -909.4081 BIC=   1869.30 sig=8/9 conv=1 feas=0 (cached)
+it23 FLAT {GBRPM} / {INTPM+LOWPRE+SLOPE+TRUCK}                k= 8 lnL=  -913.9546 BIC=   1872.78 sig=5/8 conv=1 feas=0 (cached)
+it24 FLAT {∅} / {INTPM+SLOPE+TRUCK}                           k= 6 lnL=  -923.0218 BIC=   1879.70 sig=5/6 conv=1 feas=0 (cached)
+it25 FLAT {GBRPM} / {INTPM+LOWPRE+SLOPE+TRUCK}                k= 8 lnL=  -913.9546 BIC=   1872.78 sig=5/8 conv=1 feas=0 (cached)
+it26 FLAT {GBRPM} / {INTPM+LOWPRE+SLOPE+TRUCK}                k= 8 lnL=  -913.9546 BIC=   1872.78 sig=5/8 conv=1 feas=0 (cached)
+it27 FLAT {∅} / {INTPM+LOWPRE+SLOPE+TRUCK+TRUCK_ROUTE} [mundlak] k= 8 lnL=  -913.4687 BIC=   1871.81 sig=6/8 conv=1 feas=0 (cached)
+it28 FLAT {∅} / {INTPM+LOWPRE+SLOPE+TRUCK+TRUCK_ROUTE} [mundlak] k= 8 lnL=  -913.4687 BIC=   1871.81 sig=6/8 conv=1 feas=0 (cached)
+it29 FLAT {∅} / {INTPM+LOWPRE+SLOPE}                          k= 6 lnL=  -922.5798 BIC=   1878.82 sig=5/6 conv=1 feas=0 (cached)
+it30 FLAT {GBRPM} / {INTPM+LOWPRE+SLOPE+TRUCK}                k= 8 lnL=  -913.9546 BIC=   1872.78 sig=5/8 conv=1 feas=0 (cached)
+it31 FLAT {∅} / {INTPM+LOWPRE+SLOPE+TRUCK}                    k= 7 lnL=  -917.2384 BIC=   1873.74 sig=7/7 conv=1 feas=1 (cached)
+it32 HIER[both] {∅} / {INTPM+LOWPRE+SLOPE+TRUCK}              k= 9 lnL=  -909.4081 BIC=   1869.30 sig=8/9 conv=1 feas=0 (cached)
+it33 FLAT {∅} / {INTPM+SLOPE+TRUCK}                           k= 6 lnL=  -923.0218 BIC=   1879.70 sig=5/6 conv=1 feas=0 (cached)
+it34 FLAT {GBRPM} / {INTPM+LOWPRE+SLOPE+TRUCK}                k= 8 lnL=  -913.9546 BIC=   1872.78 sig=5/8 conv=1 feas=0 (cached)
+it35 FLAT {∅} / {INTPM+LOWPRE+TRUCK}                          k= 6 lnL=  -921.5453 BIC=   1876.75 sig=5/6 conv=1 feas=0 (cached)
+it36 HIER[elasticity] {∅} / {LOWPRE+TRUCK_ROUTE} [mundlak]    k= 6 lnL=  -931.4936 BIC=   1896.64 sig=5/6 conv=1 feas=0 (cached)
+it37 FLAT {LNLENGTH} / {INTPM+LOWPRE+SLOPE+TRUCK} [len]       k= 8 lnL=  -917.0424 BIC=   1878.96 sig=8/8 conv=1 feas=1 (cached)
+it38 FLAT {GBRPM+LNLENGTH} / {LOWPRE+SLOPE+TRUCK} [len]       k= 8 lnL=  -919.8804 BIC=   1884.64 sig=5/8 conv=1 feas=0 (cached)
+it39 FLAT {GBRPM} / {LOWPRE+SLOPE}                            k= 6 lnL=  -925.6968 BIC=   1885.05 sig=5/6 conv=1 feas=0 (cached)
+it40 FLAT {LNLENGTH} / {INTPM+LOWPRE+SLOPE+TRUCK} [len]       k= 8 lnL=  -917.0424 BIC=   1878.96 sig=8/8 conv=1 feas=1 (cached)
+INIT FLAT {GBRPM+LNLENGTH} / {INTPM+TRUCK_ROUTE} [len,mundlak] k= 7 lnL=  -925.1697 BIC=   1889.61 sig=5/7 conv=1 feas=0 (cached)
+ it1 FLAT {GBRPM} / {INTPM+TRUCK_ROUTE} [mundlak]             k= 6 lnL=  -926.1296 BIC=   1885.92 sig=4/6 conv=1 feas=0 (cached)
+ it2 FLAT {GBRPM} / {INTPM}                                   k= 5 lnL=  -926.6278 BIC=   1881.30 sig=5/5 conv=1 feas=1 (cached)
+ it3 FLAT {GBRPM} / {INTPM+SLOPE+TRUCK+TRUCK_ROUTE} [mundlak] k= 8 lnL=  -916.6249 BIC=   1878.13 sig=6/8 conv=1 feas=0 (cached)
+ it4 HIER {GBRPM} / {INTPM+SLOPE}                             k= 6 lnL=  -924.4254 BIC=   1882.51 sig=5/6 conv=1 feas=0 (cached)
+ it5 HIER {∅} / {INTPM+SLOPE}                                 k= 5 lnL=  -931.4994 BIC=   1891.05 sig=4/5 conv=1 feas=0 (cached)
+ it6 HIER {∅} / {INTPM+LOWPRE+SLOPE}                          k= 6 lnL=  -922.4166 BIC=   1878.49 sig=5/6 conv=1 feas=0 (cached)
+ it7 HIER {GBRPM} / {INTPM+LOWPRE+SLOPE}                      k= 7 lnL=  -917.7516 BIC=   1874.77 sig=5/7 conv=1 feas=0 (cached)
+ it8 HIER {∅} / {LOWPRE+SLOPE}                                k= 5 lnL=  -934.5013 BIC=   1897.05 sig=4/5 conv=1 feas=0 (cached)
+ it9 FLAT {GBRPM} / {SLOPE}                                   k= 5 lnL=  -931.2725 BIC=   1890.59 sig=4/5 conv=1 feas=0 (cached)
+it10 FLAT {GBRPM+LNLENGTH} / {SLOPE} [len]                    k= 6 lnL=  -928.8933 BIC=   1891.44 sig=5/6 conv=1 feas=0 (cached)
+it11 HIER[baseline] {GBRPM} / {SLOPE}                         k= 6 lnL=  -923.7033 BIC=   1881.06 sig=6/6 conv=1 feas=1 (cached)
+it12 HIER[baseline] {GBRPM} / {∅}                             k= 5 lnL=  -928.4891 BIC=   1885.03 sig=5/5 conv=1 feas=1 (cached)
+it13 HIER[baseline] {GBRPM} / {INTPM}                         k= 6 lnL=  -923.9788 BIC=   1881.61 sig=6/6 conv=1 feas=1 (cached)
+it14 HIER {GBRPM} / {INTPM}                                   k= 5 lnL=  -926.6786 BIC=   1881.40 sig=5/5 conv=1 feas=1 (cached)
+it15 HIER {∅} / {LOWPRE+SLOPE}                                k= 5 lnL=  -934.5013 BIC=   1897.05 sig=4/5 conv=1 feas=0 (cached)
+it16 HIER[both] {GBRPM} / {INTPM}                             k= 7 lnL=  -923.0498 BIC=   1885.37 sig=6/7 conv=1 feas=0 (cached)
+it17 HIER {∅} / {INTPM}                                       k= 4 lnL=  -933.2024 BIC=   1888.84 sig=4/4 conv=1 feas=1 (cached)
+it18 FLAT {∅} / {INTPM}                                       k= 4 lnL=  -933.0263 BIC=   1888.49 sig=4/4 conv=1 feas=1 (cached)
+it19 FLAT {GBRPM} / {INTPM}                                   k= 5 lnL=  -926.6278 BIC=   1881.30 sig=5/5 conv=1 feas=1 (cached)
+it20 FLAT {GBRPM} / {INTPM}                                   k= 5 lnL=  -926.6278 BIC=   1881.30 sig=5/5 conv=1 feas=1 (cached)
+it21 HIER[both] {GBRPM} / {INTPM}                             k= 7 lnL=  -923.0498 BIC=   1885.37 sig=6/7 conv=1 feas=0 (cached)
+it22 FLAT {GBRPM} / {INTPM+TRUCK}                             k= 6 lnL=  -920.8884 BIC=   1875.43 sig=5/6 conv=1 feas=0 (cached)
+it23 FLAT {∅} / {INTPM}                                       k= 4 lnL=  -933.0263 BIC=   1888.49 sig=4/4 conv=1 feas=1 (cached)
+it24 FLAT {GBRPM+LNLENGTH} / {INTPM} [len]                    k= 6 lnL=  -925.4197 BIC=   1884.50 sig=5/6 conv=1 feas=0 (cached)
+it25 FLAT {∅} / {INTPM}                                       k= 4 lnL=  -933.0263 BIC=   1888.49 sig=4/4 conv=1 feas=1 (cached)
+it26 FLAT {GBRPM+LNLENGTH} / {INTPM} [len]                    k= 6 lnL=  -925.4197 BIC=   1884.50 sig=5/6 conv=1 feas=0 (cached)
+it27 HIER[both] {GBRPM} / {SLOPE}                             k= 7 lnL=  -923.4217 BIC=   1886.11 sig=6/7 conv=1 feas=0 (cached)
+it28 FLAT {GBRPM+LNLENGTH} / {INTPM} [len]                    k= 6 lnL=  -925.4197 BIC=   1884.50 sig=5/6 conv=1 feas=0 (cached)
+it29 FLAT {∅} / {INTPM}                                       k= 4 lnL=  -933.0263 BIC=   1888.49 sig=4/4 conv=1 feas=1 (cached)
+it30 FLAT {∅} / {INTPM}                                       k= 4 lnL=  -933.0263 BIC=   1888.49 sig=4/4 conv=1 feas=1 (cached)
+it31 FLAT {GBRPM} / {INTPM}                                   k= 5 lnL=  -926.6278 BIC=   1881.30 sig=5/5 conv=1 feas=1 (cached)
+it32 FLAT {GBRPM} / {∅}                                       k= 4 lnL=  -932.1482 BIC=   1886.73 sig=4/4 conv=1 feas=1 (cached)
+it33 FLAT {GBRPM} / {INTPM+TRUCK_ROUTE} [mundlak]             k= 6 lnL=  -926.1296 BIC=   1885.92 sig=4/6 conv=1 feas=0 (cached)
+it34 FLAT {GBRPM} / {INTPM+SLOPE}                             k= 6 lnL=  -924.7812 BIC=   1883.22 sig=5/6 conv=1 feas=0 (cached)
+it35 FLAT {GBRPM+LNLENGTH} / {INTPM} [len]                    k= 6 lnL=  -925.4197 BIC=   1884.50 sig=5/6 conv=1 feas=0 (cached)
+it36 FLAT {GBRPM} / {INTPM+TRUCK_ROUTE} [mundlak]             k= 6 lnL=  -926.1296 BIC=   1885.92 sig=4/6 conv=1 feas=0 (cached)
+it37 FLAT {∅} / {INTPM}                                       k= 4 lnL=  -933.0263 BIC=   1888.49 sig=4/4 conv=1 feas=1 (cached)
+it38 FLAT {GBRPM} / {INTPM+SLOPE}                             k= 6 lnL=  -924.7812 BIC=   1883.22 sig=5/6 conv=1 feas=0 (cached)
+it39 FLAT {GBRPM} / {INTPM+TRUCK_ROUTE} [mundlak]             k= 6 lnL=  -926.1296 BIC=   1885.92 sig=4/6 conv=1 feas=0 (cached)
+it40 FLAT {GBRPM} / {INTPM+TRUCK_ROUTE} [mundlak]             k= 6 lnL=  -926.1296 BIC=   1885.92 sig=4/6 conv=1 feas=0 (cached)
+
+====================================================================================================
+TABLA COMPARATIVA (43 especificaciones evaluadas, ordenada por BIC)
+====================================================================================================
+ rank                                                            spec form     random  k         lnL         bic  delta_bic_vs_best_feasible  n_significant  n_insignificant  n_boundary  converged  feasible
+    1                                             RE_ELAST (canonico) hier elasticity  9 -905.496176 1861.477599                    0.000000              9                0           0       True      True
+    2                                              RE_BASE (canonico) hier   baseline  9 -905.997115 1862.479476                    1.001877              9                0           0       True      True
+    3                           FLAT {∅} / {INTPM+LOWPRE+SLOPE+TRUCK} flat       none  7 -917.238423 1873.743149                   12.265550              7                0           0       True      True
+    4              FLAT {LNLENGTH} / {INTPM+LOWPRE+SLOPE+TRUCK} [len] flat       none  8 -917.042356 1878.960487                   17.482888              8                0           0       True      True
+    5                                HIER[baseline] {GBRPM} / {SLOPE} hier   baseline  6 -923.703339 1881.063509                   19.585910              6                0           0       True      True
+    6                                          FLAT {GBRPM} / {INTPM} flat       none  5 -926.627756 1881.302871                   19.825272              5                0           0       True      True
+    7                                          FLAT {GBRPM} / {INTPM} flat       none  5 -926.627756 1881.302871                   19.825272              5                0           0       True      True
+    8                                          HIER {GBRPM} / {INTPM} hier       none  5 -926.678631 1881.404621                   19.927022              5                0           0       True      True
+    9                                HIER[baseline] {GBRPM} / {INTPM} hier   baseline  6 -923.978829 1881.614488                   20.136889              6                0           0       True      True
+   10                                    HIER[baseline] {GBRPM} / {∅} hier   baseline  5 -928.489099 1885.025557                   23.547958              5                0           0       True      True
+   11                                              FLAT {GBRPM} / {∅} flat       none  4 -932.148184 1886.734254                   25.256655              4                0           0       True      True
+   12                                              FLAT {∅} / {INTPM} flat       none  4 -933.026334 1888.490555                   27.012956              4                0           0       True      True
+   13                                              HIER {∅} / {INTPM} hier       none  4 -933.202383 1888.842653                   27.365054              4                0           0       True      True
+   14                                                   RE (canonico) hier       both 10 -905.457657 1867.010033                    5.532434              9                1           0       True     False
+   15 HIER {GBRPM} / {INTPM+LOWPRE+SLOPE+TRUCK+TRUCK_ROUTE} [mundlak] hier       none  9 -908.575700 1867.636646                    6.159047              4                5           0       True     False
+... (28 especificaciones mas en el CSV/Markdown)
+
+>>> Mejor modelo factible (todos los parametros significativos):
+    RE_ELAST (canonico)  BIC = 1861.4776  lnL = -905.4962  k = 9
+
+Salidas escritas en mh_search_output:
+  - results_csv: mh_search_output/mh_search_results.csv
+  - results_md: mh_search_output/mh_search_results.md
+  - params_csv: mh_search_output/mh_search_parameters.csv

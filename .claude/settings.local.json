@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python3:*)",
+      "Bash(pytest:*)",
+      "Read",
+      "Edit",
+      "Write"
+    ]
+  }
+}
