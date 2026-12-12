@@ -1,37 +1,25 @@
 #!/usr/bin/env python3
+# -*- coding: utf-8 -*-
 """
-washington_mh_search_full32.py
-==============================
+washington_mh_search_full32.py - Refactorizado (investigador senior)
+====================================================================
 
-Búsqueda metaheurística (Simulated Annealing + exhaustive combinatoria) sobre
-especificaciones de modelos NB2 de siniestralidad vial, **compatible con
-TEST_Mario.py** sin modificarlo.
+Busqueda metaheuristica (Simulated Annealing + exhaustive combinatoria) sobre
+especificaciones de modelos NB2 de siniestralidad vial, compatible con
+TEST_Mario.py sin modificarlo.
 
-CORRECCIÓN vs washington_mh_search.py:
-  El algoritmo original limitaba los pools de búsqueda a
-  UPPER_VARS (1 var) + LOWER_VARS (4 vars) + MUNDLAK_VARS (1 var) de
-  TEST_Mario.py, es decir apenas ~6 variables candidatas. Esta versión
-  expande el espacio de búsqueda a las 28 columnas elegibles de
-  RAW_COLUMNS (32 columnas totales menos ID, ROUTE, FREQ y LENGTH que no
-  son regresores elegibles).
-
-NUEVO en esta versión:
-  * Validación inicial obligatoria de los 5 modelos canonicos de
-    TEST_Mario.py (FLAT, HIER, RE, RE_ELAST, RE_BASE) usando los pools
-    CANÓNICOS (UPPER_VARS / LOWER_VARS de TEST_Mario.py). Si alguno no
-    converge (conv=1 y lnL finito), se aborta antes de la búsqueda.
-  * Búsqueda combinatoria sobre los 5 modelos (FLAT, HIER, RE, RE_ELAST,
-    RE_BASE), cada uno con subconjuntos de Nivel A (upper) y Nivel B
-    (lower), est_length y Mundlak.
-  * --max-vars para controlar la explosión combinatoria (máximo número
-    total de variables upper + lower + mundlak_vars por especificación).
-  * --workers para paralelismo seguro en macOS (ThreadPoolExecutor).
-  * Caché atómico (escritura en archivo temporal + os.replace) para evitar
-    archivos .pkl de 0 bytes o corruptos.
-  * Exportación de tablas comparativas: global y por modelo.
-
-No altera TEST_Mario.py: lo carga como módulo de solo lectura mediante
-importlib.
+Mejoras (refactor senior investigador):
+  * Calibracion automatica de temperatura SA a partir de muestras de Delta-fitness.
+  * Contador NFE (Number of Function Evaluations): reales vs cache hits.
+  * Penalidad graduada por parametros no significativos (sin step flat).
+  * Persistencia de cache por lotes (close/restart), NO por iteracion ni por hit.
+  * Ejecucion JAX segura (secuencial, sin ThreadPoolExecutor sobre objetos JAX).
+  * Generador de subconjuntos sin materializar listas gigantes (exhaustive).
+  * Multi-semilla con estadisticas: mejor / mediana / IQR / peor.
+  * Curvas de convergencia (historia por corrida y agregada).
+  * Mutacion garantizada de progreso (nunca devuelve estado identico para
+    mutaciones bloqueadas/invalidas).
+  * CLI y salidas CSV/Markdown retrocompatibles.
 """
 
 from __future__ import annotations
@@ -42,148 +30,202 @@ import json
 import math
 import os
 import pickle
+import random
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Configuración de entorno JAX (debe ir ANTES de importar jax / TEST_Mario).
+# ---------------------------------------------------------------------------
+# XLA_PYTHON_CLIENT_PREALLOCATE=false: no pre-allocar el ~90% de la VRAM al
+# arrancar, evitando saturar la GPU en servidor con 64 GB RAM. El usuario
+# puede sobrescribir exportando la variable antes de ejecutar el script.
+# JAX_ENABLE_X64=true: precisión doble para mayor estabilidad numérica en SA.
+# ═════════════════════════════════════════════════════════════════════════════
+os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+os.environ.setdefault("JAX_ENABLE_X64", "true")
 import sys
-import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
-from importlib.util import module_from_spec, spec_from_file_location
+from datetime import datetime, timezone
+from itertools import combinations
 from pathlib import Path
-from threading import Lock
-from typing import Self
+from typing import Dict, List, Optional, Sequence, Tuple
 
-import jax.numpy as jnp
 import numpy as np
-import pandas as pd
-from scipy.stats import norm, t as student_t
+import jax
 
-HERE = Path(__file__).resolve().parent
-BASE_MODULE = HERE / "TEST_Mario.py"
+# ---------------------------------------------------------------------------
+# TEST_Mario se carga solo lectura (nunca se modifica).
+# ---------------------------------------------------------------------------
+TEST_MARIO_PATH = Path(__file__).resolve().parent / "TEST_Mario.py"
 
-if not BASE_MODULE.exists():
-    raise SystemExit(f"No se encuentra el modulo base: {BASE_MODULE}")
+_TEST_MARIO_LOADED: bool = False
+_wm = None  # modulo TEST_Mario
 
-_spec = spec_from_file_location("washington_quick_base_full32", str(BASE_MODULE))
-wm = module_from_spec(_spec)  # type: ignore[arg-type]
-_spec.loader.exec_module(wm)  # type: ignore[union-attr]
+try:
+    from importlib.util import module_from_spec, spec_from_file_location
 
-# ════════════════════════════════════════════════════════════════════════════
-# Espacio de búsqueda: las 28 columnas elegibles de RAW_COLUMNS de TEST_Mario.py
-# ════════════════════════════════════════════════════════════════════════════
+    _spec = spec_from_file_location("washington_quick_base_full32", str(TEST_MARIO_PATH))
+    if _spec is None or _spec.loader is None:
+        raise ImportError(f"No se pudo cargar TEST_Mario desde {TEST_MARIO_PATH}")
+    _wm = module_from_spec(_spec)  # type: ignore[arg-type]
+    _spec.loader.exec_module(_wm)  # type: ignore[union-attr]
+    _TEST_MARIO_LOADED = True
+except Exception as _exc:  # pragma: no cover - fallback en tiempo de ejecucion
+    print(f"ADVERTENCIA: no se pudo importar TEST_Mario ({_exc}). "
+          f"Intentando import por nombre...", file=sys.stderr)
+    try:
+        import TEST_Mario as _wm  # type: ignore[no-redef]
+        _TEST_MARIO_LOADED = True
+    except Exception as _exc2:  # pragma: no cover
+        print(f"ERROR: no se pudo importar TEST_Mario de ninguna forma: {_exc2}",
+              file=sys.stderr)
+        sys.exit(1)
 
-# Las 32 columnas RAW_COLUMNS de TEST_Mario.py (líneas 104-109).
-RAW_COLUMNS_FULL = (
-    "ID", "FREQ", "ROUTE", "LENGTH", "INCLANES", "DECLANES", "WIDTH",
-    "MIMEDSH", "MXMEDSH", "SPEED", "URB", "FC", "AADT", "SINGLE", "DOUBLE",
-    "TRAIN", "PEAKHR", "GRADEBR", "MIGRADE", "MXGRADE", "MXGRDIFF", "TANGENT",
-    "CURVES", "MINRAD", "ACCESS", "MEDWIDTH", "FRICTION", "ADTLANE", "SLOPE",
-    "INTECHAG", "AVEPRE", "AVESNOW",
-)
+wm = _wm
 
-# Columnas NO elegibles como regresores en el espacio de búsqueda:
-#   ID       : identificador de segmento (llave)
-#   ROUTE    : define grupos / clusters para efectos aleatorios
-#   FREQ     : variable dependiente (y)
-#   LENGTH   : offset ln(LENGTH) o regresor via est_length (se maneja aparte)
+# ═════════════════════════════════════════════════════════════════════════════
+# Constantes derivadas de TEST_Mario.py (solo lectura)
+# ═════════════════════════════════════════════════════════════════════════════
+
+DATA_URL = wm.DATA_URL
+RAW_COLUMNS_FULL: Tuple[str, ...] = wm.RAW_COLUMNS  # 32 columnas
+N_DRAWS = int(wm.N_DRAWS)
+SEED_JAX = int(wm.SEED)
+DROP_IDS = tuple(wm.DROP_IDS)
+ROUTE_SUFFIX = wm.ROUTE_SUFFIX
+
+# Modelos canonicos: MODELS es (('FLAT','flat','none'), ...) -> extraer nombres.
+ALL_MODEL_NAMES: Tuple[str, ...] = tuple(m[0] for m in wm.MODELS)  # type: ignore[attr-defined]
+
+# Mapeo nombre -> (form, random) strings tal como espera CountModel de TEST_Mario.
+MODEL_FORM_RANDOM: Dict[str, Tuple[str, str]] = {
+    m[0]: (m[1], m[2]) for m in wm.MODELS  # type: ignore[misc]
+}
+
+DEFAULT_ALPHA: float = 0.05
+DEFAULT_COOLING: float = 0.95
+DEFAULT_ITERATIONS: int = 40
+DEFAULT_RESTARTS: int = 2
+DEFAULT_SEED: int = 20261211
+DEFAULT_CALIB_SAMPLES: int = 30
+DEFAULT_MAX_VARS: int = 3          # 3 variables por especificacion
+DEFAULT_T0: float = 0.0            # 0 => auto-calibrar
+DEFAULT_MODE: str = "exhaustive"   # modo exhaustivo por defecto
+DEFAULT_DEVICE: str = "gpu"        # GPU por defecto (servidor NVIDIA)
+
+# Columnas NO elegibles como regresores: ID, FREQ, ROUTE, LENGTH.
 _NON_ELIGIBLE = {"ID", "FREQ", "ROUTE", "LENGTH"}
 
-# 28 columnas candidatas para nivel A (upper) o nivel B (lower).
-ELIGIBLE_COLUMNS = tuple(
+# 28 columnas candidatas (RAW_COLUMNS menos las 4 no elegibles).
+ELIGIBLE_COLUMNS: Tuple[str, ...] = tuple(
     c for c in RAW_COLUMNS_FULL if c not in _NON_ELIGIBLE
 )
 
-# Pools CANÓNICOS de TEST_Mario.py (usados solo para validación inicial de
-# los modelos canonicos; garantizan k pequeño y convergencia confiable).
-CANONICAL_UPPER_POOL = wm.UPPER_VARS   # ("GBRPM",)
-CANONICAL_LOWER_POOL = wm.LOWER_VARS   # ("SLOPE","TRUCK","INTPM","LOWPRE")
-
-# Por defecto, las 28 elegibles se ponen en ambos pools de búsqueda.
+# Pools por defecto: todas las 28 elegibles.
 DEFAULT_UPPER_POOL = ELIGIBLE_COLUMNS
 DEFAULT_LOWER_POOL = ELIGIBLE_COLUMNS
 DEFAULT_MUNDLAK_POOL = ELIGIBLE_COLUMNS
 
+# Pools CANONICOS de TEST_Mario.py (solo para validacion inicial de modelos
+# canonicos; garantizan k pequeno y convergencia confiable).
+CANONICAL_UPPER_POOL = wm.UPPER_VARS   # ("GBRPM",)
+CANONICAL_LOWER_POOL = wm.LOWER_VARS   # ("SLOPE","TRUCK","INTPM","LOWPRE")
+CANONICAL_MUNDLAK_POOL = wm.MUNDLAK_VARS  # ("TRUCK",)
+
 LENGTH_VAR = "LNLENGTH"  # ln(LENGTH) como regresor del nivel A
 
-# Los 5 modelos soportados, con su configuracion de efectos aleatorios.
-# Cada entrada: (nombre, form, random)
-MODEL_SPECS = [
-    ("FLAT",  "flat",  "none"),
-    ("HIER",  "hier",  "none"),
-    ("RE",    "hier",  "both"),
-    ("RE_ELAST", "hier", "elasticity"),
-    ("RE_BASE", "hier", "baseline"),
-]
-
-# Mapeo de nombre de modelo a (form, random) para filtrado manual.
-MODEL_CONFIG_MAP: dict[str, tuple[str, str]] = {
-    name: (form, random) for name, form, random in MODEL_SPECS
-}
-
-# Nombres de modelo en orden canonico para CLI.
-ALL_MODEL_NAMES = tuple(name for name, _, _ in MODEL_SPECS)
-
 BIG = 1e9
-DEFAULT_ALPHA = 0.05
 LOG_SIGMA_BOUNDARY = math.log(1e-4)
-DEFAULT_MAX_VARS = 12  # límite por defecto para controlar explosión combinatoria
-
-# ════════════════════════════════════════════════════════════════════════════
-# Selección manual de modelos (editar este diccionario para activar/desactivar)
-# ════════════════════════════════════════════════════════════════════════════
-# Pon a False cualquier modelo que no quieras ejecutar. Esto afecta tanto a la
-# validación canonica como a la búsqueda combinatoria (SA y exhaustive).
-# También puedes sobrescribirlo desde la CLI con --models.
-RUN_MODELS = {
-    "FLAT": True,
-    "HIER": True,
-    "RE": True,
-    "RE_ELAST": True,
-    "RE_BASE": True,
-}
+_NEG_INF = float("-inf")
+_LARGE_BIC = 1e18
 
 
-def active_models() -> tuple[str, ...]:
-    """Retorna los nombres de los modelos marcados como True en RUN_MODELS."""
-    return tuple(
-        name for name, active in RUN_MODELS.items() if active
-    )
+# ===========================================================================
+# Utilidades de numeros finitos
+# ===========================================================================
+
+def _is_finite_number(value) -> bool:
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError):
+        return False
 
 
-# ════════════════════════════════════════════════════════════════════════════
-# Huella de datos
-# ════════════════════════════════════════════════════════════════════════════
+# ===========================================================================
+# Estadisticas NFE (Number of Function Evaluations)
+# ===========================================================================
 
-def fingerprint(df: pd.DataFrame) -> str:
-    h = hashlib.sha256()
-    h.update(pd.util.hash_pandas_object(df, index=False).values.tobytes())
-    return h.hexdigest()
+@dataclass
+class NFECounter:
+    """Contador de evaluaciones reales vs aciertos de cache."""
+    real_evaluations: int = 0
+    cache_hits: int = 0
+
+    @property
+    def total(self) -> int:
+        return self.real_evaluations + self.cache_hits
+
+    @property
+    def hit_rate(self) -> float:
+        if self.total == 0:
+            return 0.0
+        return self.cache_hits / self.total
+
+    def record_real(self, n: int = 1) -> None:
+        self.real_evaluations += n
+
+    def record_hit(self, n: int = 1) -> None:
+        self.cache_hits += n
+
+    def to_dict(self) -> dict:
+        return {
+            "real_evaluations": self.real_evaluations,
+            "cache_hits": self.cache_hits,
+            "total": self.total,
+            "hit_rate": self.hit_rate,
+        }
 
 
-# ════════════════════════════════════════════════════════════════════════════
-# Base de datos fija para toda la búsqueda
-# ════════════════════════════════════════════════════════════════════════════
+# ===========================================================================
+# Contexto de datos fijo (preparado una sola vez para toda la busqueda)
+# ===========================================================================
+
+@dataclass
+class SearchContext:
+    df: object  # pd.DataFrame
+    dropped: list
+    n: int
+    n_routes: int
+    route: object  # jnp.ndarray
+    y: object  # jnp.ndarray
+    ln_aadt: object  # jnp.ndarray
+    draws: object  # jnp.ndarray
+    fingerprint: str
+
 
 def prepare_fixed_data(
-    source: str = wm.DATA_URL,
-    drop_ids: tuple[int, ...] = wm.DROP_IDS,
-    upper_pool: tuple[str, ...] = DEFAULT_UPPER_POOL,
-    lower_pool: tuple[str, ...] = DEFAULT_LOWER_POOL,
-    mundlak_pool: tuple[str, ...] = DEFAULT_MUNDLAK_POOL,
-) -> dict:
-    """Construye UNA base de datos fija para toda la búsqueda.
+    source: str = DATA_URL,
+    drop_ids: Tuple[int, ...] = DROP_IDS,
+    upper_pool: Tuple[str, ...] = DEFAULT_UPPER_POOL,
+    lower_pool: Tuple[str, ...] = DEFAULT_LOWER_POOL,
+    mundlak_pool: Tuple[str, ...] = DEFAULT_MUNDLAK_POOL,
+) -> SearchContext:
+    """Construye UNA base de datos fija para toda la busqueda.
 
-    La limpieza automática (regla R1) se aplica sobre la UNION de los campos
+    La limpieza automatica (regla R1) se aplica sobre la UNION de los campos
     brutos de todas las variables candidatas, de modo que el tamaño de la
     muestra (n) y las rutas sean identicos para cada candidata. Esto hace
     que lnL y BIC sean comparables entre especificaciones.
     """
+    import pandas as pd
+
     d = wm.build_variables(wm.load_raw(source))
 
     # LNLENGTH se necesita cuando una candidata estima ln(LENGTH) como
     # regresor del nivel A; se crea una sola vez para todas las candidatas.
     d["LNLENGTH"] = np.log(d["LENGTH"])
 
-    pool_vars: list[str] = []
+    pool_vars: List[str] = []
     for v in upper_pool + lower_pool + mundlak_pool:
         if v not in pool_vars:
             pool_vars.append(v)
@@ -203,1320 +245,1616 @@ def prepare_fixed_data(
 
     # Los terminos de Mundlak (medias por ruta) se precalculan una sola vez.
     for v in mundlak_pool:
-        d[v + wm.ROUTE_SUFFIX] = d.groupby("ROUTE")[v].transform("mean")
+        d[v + ROUTE_SUFFIX] = d.groupby("ROUTE")[v].transform("mean")
 
     codes, _ = pd.factorize(d["ROUTE"])
     n = len(d)
-    ctx: dict = {
-        "df": d,
-        "dropped": dropped,
-        "n": n,
-        "route": jnp.asarray(codes),
-        "n_routes": int(codes.max()) + 1,
-        "y": jnp.asarray(d["FREQ"].to_numpy(dtype=float)),
-        "ln_aadt": jnp.asarray(np.log(d["AADT"].to_numpy(dtype=float))),
-    }
-    ctx["draws"] = wm.halton_normals(ctx["n_routes"], int(wm.N_DRAWS), int(wm.SEED))
-    ctx["fingerprint"] = fingerprint(d)
+    ctx = SearchContext(
+        df=d,
+        dropped=dropped,
+        n=n,
+        n_routes=int(codes.max()) + 1,
+        route=wm.jnp.asarray(codes),
+        y=wm.jnp.asarray(d["FREQ"].to_numpy(dtype=float)),
+        ln_aadt=wm.jnp.asarray(np.log(d["AADT"].to_numpy(dtype=float))),
+        draws=wm.halton_normals(int(codes.max()) + 1, N_DRAWS, SEED_JAX),
+        fingerprint=hashlib.sha256(
+            pd.util.hash_pandas_object(d, index=False).values.tobytes()
+        ).hexdigest(),
+    )
     return ctx
 
 
-# ════════════════════════════════════════════════════════════════════════════
-# Representacion de la solucion (cromosoma / estado)
-# ════════════════════════════════════════════════════════════════════════════
-
-@dataclass(frozen=True)
-class Spec:
-    """Especificacion candidata de un modelo NB2 jerarquico.
-
-    form          : 'flat' | 'hier'
-    random        : 'none' | 'both' | 'elasticity' | 'baseline'
-    upper         : variables de nivel A (efecto constante), sin LNLENGTH
-    lower         : variables de nivel B (elasticidad), sin terminos Mundlak
-    est_length    : si True, LNLENGTH entra al nivel A con coeficiente
-                    estimado (y no como offset)
-    mundlak       : si True, se incluyen medias por ruta en el nivel B
-    mundlak_vars  : variables a las que se les aplica Mundlak
-    name          : etiqueta opcional (modelos canonicos de TEST_Mario.py)
-    """
-
-    form: str = "hier"
-    random: str = "none"
-    upper: tuple[str, ...] = ()
-    lower: tuple[str, ...] = ()
-    est_length: bool = False
-    mundlak: bool = False
-    mundlak_vars: tuple[str, ...] = ()
-    name: str = ""
-
-    def effective_upper(self) -> tuple[str, ...]:
-        u = list(self.upper)
-        if self.est_length and LENGTH_VAR not in u:
-            u.append(LENGTH_VAR)
-        return tuple(sorted(u))
-
-    def effective_lower(self) -> tuple[str, ...]:
-        low = list(self.lower)
-        if self.mundlak:
-            for v in self.mundlak_vars:
-                nm = v + wm.ROUTE_SUFFIX
-                if nm not in low:
-                    low.append(nm)
-        return tuple(sorted(low))
-
-    def total_vars(self) -> int:
-        """Número total de variables regresoras (upper + lower + mundlak_vars)."""
-        return len(self.effective_upper()) + len(self.effective_lower())
-
-    def label(self) -> str:
-        if self.name:
-            return self.name
-        tier_a = "+".join(self.effective_upper()) or "∅"
-        tier_b = "+".join(self.effective_lower()) or "∅"
-        rnd = f"[{self.random}]" if (self.form == "hier" and self.random != "none") else ""
-        extra = []
-        if self.est_length:
-            extra.append("len")
-        if self.mundlak:
-            extra.append("mundlak")
-        return (
-            f"{self.form.upper()}{rnd} {{{tier_a}}} / {{{tier_b}}}"
-            + (f" [{','.join(extra)}]" if extra else "")
-        )
-
-    def canonical_key(self, data_fingerprint: str) -> str:
-        """Firma canonica para el cache (excluye la etiqueta cosmetica)."""
-        payload = {
-            "form": self.form,
-            "random": self.random,
-            "upper": list(self.upper),
-            "lower": list(self.lower),
-            "est_length": self.est_length,
-            "mundlak": self.mundlak,
-            "mundlak_vars": list(self.mundlak_vars),
-            "data": data_fingerprint,
-            "ndraws": int(wm.N_DRAWS),
-            "seed": int(wm.SEED),
-        }
-        return hashlib.sha256(
-            json.dumps(payload, sort_keys=True).encode("utf-8")
-        ).hexdigest()
-
-    def structural_ok(self, upper_pool, lower_pool, mundlak_pool) -> bool:
-        if self.form not in ("flat", "hier"):
-            return False
-        if self.form == "flat" and self.random != "none":
-            return False  # efectos aleatorios solo en hier
-        if self.random not in ("none", "both", "elasticity", "baseline"):
-            return False
-        for v in self.upper:
-            if v != LENGTH_VAR and v not in upper_pool:
-                return False
-        if any(v not in lower_pool for v in self.lower):
-            return False
-        if self.mundlak:
-            if not self.mundlak_vars or any(
-                v not in mundlak_pool for v in self.mundlak_vars
-            ):
-                return False
-        elif self.mundlak_vars:
-            return False
-        return True
-
-
-# ════════════════════════════════════════════════════════════════════════════
-# Inferencia parametro a parametro (replica la convención de TEST_Mario.py)
-# ════════════════════════════════════════════════════════════════════════════
-
-@dataclass
-class ParamResult:
-    parameter: str      # nombre en escala de informe (log_ quitado)
-    estimate: float     # en escala de informe (exp para log_*)
-    se: float
-    z: float            # estadistico (z ~ N(0,1) por defecto; opcional t)
-    p_value: float | None
-    significant: bool
-    boundary: bool      # True si sigma en el borde (estimado como 0)
-    log_scale: bool     # True si el parametro viaja en escala log
-
-
-def parameter_inference(
-    fit,
-    alpha: float = DEFAULT_ALPHA,
-    stat_kind: str = "z",
-    df_resid: int | None = None,
-) -> list[ParamResult]:
-    """Inferencia parametro a parametro, equivalente a coef_table de TEST_Mario.py.
-
-    Se reporta significancia para TODOS los parámetros estimados:
-      * Coeficientes del nivel A (delta[*]) y nivel B (gamma[*]):
-        z = estimate / se, p = 2*sf(|z|) (o t de Student con df_resid).
-      * Parámetros de dispersión (log_alpha): se reportan en escala de
-        informe (exp) con SE por el método del delta; significancia por z.
-      * Parámetros de escala de efectos aleatorios (log_sigma_u, log_sigma_v):
-        si theta < log(1e-4) => sigma en el borde, estimate = 0, se/z/p no
-        definidos, significant = False, boundary = True.
-        Si no están en el borde, se evalúan con z como cualquier otro parámetro.
-    """
-    m = fit.m
-    theta = np.asarray(fit.theta, dtype=float)
-    se = np.sqrt(np.clip(np.diag(fit.cov), 0.0, None))
-    use_cluster = fit.cov_cluster is not None
-    sec = None
-    if use_cluster:
-        sec = np.sqrt(np.clip(np.diag(fit.cov_cluster), 0.0, None))
-
-    out: list[ParamResult] = []
-    for j, name in enumerate(m.names):
-        if name.startswith("log_sigma") and theta[j] < LOG_SIGMA_BOUNDARY:
-            # Varianza de efecto aleatorio en el borde: no distinguible de 0.
-            out.append(
-                ParamResult(
-                    name[4:], 0.0, np.nan, np.nan, None, False, True, True
-                )
-            )
-            continue
-
-        t = float(theta[j])
-        is_log = name.startswith("log_")
-        scale = math.exp(t) if is_log else 1.0
-        est = math.exp(t) if is_log else t
-        s = scale * (float(sec[j]) if use_cluster else float(se[j]))
-        if not np.isfinite(s) or s <= 0:
-            z = p = np.nan
-        else:
-            z = est / s
-            if stat_kind == "t" and df_resid and df_resid > 0:
-                p = float(2 * student_t.sf(abs(z), df_resid))
-            else:
-                p = float(2 * norm.sf(abs(z)))
-        sig = bool(np.isfinite(p) and p < alpha)
-        out.append(
-            ParamResult(
-                name.replace("log_", "", 1),
-                est,
-                float(s),
-                float(z),
-                p,
-                sig,
-                False,
-                is_log,
-            )
-        )
-    return out
-
-
-# ════════════════════════════════════════════════════════════════════════════
-# Resultado de una candidata evaluada
-# ════════════════════════════════════════════════════════════════════════════
-
-@dataclass
-class CandidateResult:
-    spec: Spec
-    key: str
-    label: str
-    converged: bool
-    lnL: float
-    k: int
-    n: int
-    n_routes: int
-    bic: float
-    aic: float
-    params: list[ParamResult]
-    n_significant: int
-    n_insignificant: int
-    n_boundary: int
-    all_required_significant: bool
-    feasible: bool
-    fitness: float
-    elapsed_s: float
-    cached: bool = False
-    error: str | None = None
-    theta: np.ndarray | None = None
-    model_name: str = ""
-
-    @property
-    def min_p(self) -> float:
-        vals = [
-            p.p_value
-            for p in self.params
-            if p.p_value is not None and math.isfinite(p.p_value)
-        ]
-        return float(min(vals)) if vals else np.nan
-
-    @property
-    def max_p(self) -> float:
-        vals = [
-            p.p_value
-            for p in self.params
-            if p.p_value is not None and math.isfinite(p.p_value)
-        ]
-        return float(max(vals)) if vals else np.nan
-
-
-# ════════════════════════════════════════════════════════════════════════════
-# Estimacion de una candidata con caché
-# ════════════════════════════════════════════════════════════════════════════
+# ===========================================================================
+# Configuracion de busqueda
+# ===========================================================================
 
 @dataclass
 class SearchConfig:
-    mode: str = "sa"                   # "sa" | "exhaustive"
-    iterations: int = 40
-    restarts: int = 2
-    t0: float = 20.0
-    cooling: float = 0.95
+    mode: str = DEFAULT_MODE              # "sa" | "exhaustive"
+    iterations: int = DEFAULT_ITERATIONS
+    restarts: int = DEFAULT_RESTARTS
+    t0: float = DEFAULT_T0                # 0 => auto-calibrar
+    cooling: float = DEFAULT_COOLING
     alpha: float = DEFAULT_ALPHA
-    stat_kind: str = "z"               # "z" | "t"
-    exempt: tuple[str, ...] = ()       # parametros exentos de significancia
-    penalty_insig: float = 50.0
-    big: float = BIG
-    seed: int = 20261211
-    cache_file: Path = Path("mh_search_full32_cache.pkl")
-    max_vars: int | None = DEFAULT_MAX_VARS
-    workers: int = 1                   # hilos para paralelismo (macOS seguro)
-    move_weights: dict = field(
-        default_factory=lambda: {
-            "form": 0.10,
-            "random": 0.10,
-            "upper": 0.18,
-            "lower": 0.18,
-            "length": 0.08,
-            "mundlak": 0.06,
-            "mundlak_var": 0.12,
-            "jump": 0.18,
+    stat_kind: str = "z"
+    exempt: Tuple[str, ...] = ()
+    seed: int = DEFAULT_SEED
+    out_dir: str = "mh_search_full32_output"
+    max_vars: Optional[int] = DEFAULT_MAX_VARS
+    validate_canonical: bool = True
+    models: Optional[Tuple[str, ...]] = None
+    no_cache: bool = False
+    show_top: int = 15
+    upper_pool: Tuple[str, ...] = DEFAULT_UPPER_POOL
+    lower_pool: Tuple[str, ...] = DEFAULT_LOWER_POOL
+    mundlak_pool: Tuple[str, ...] = DEFAULT_MUNDLAK_POOL
+    calib_samples: int = DEFAULT_CALIB_SAMPLES
+    n_seeds: int = 1                       # numero de corridas multi-semilla
+    seed_list: Optional[Tuple[int, ...]] = None
+    cache_flush_every: int = 0             # 0 => solo al cierre/restart
+    workers: int = 1                       # mantenido por compatibilidad CLI (no se usa ThreadPoolExecutor sobre JAX)
+    device: str = DEFAULT_DEVICE           # "auto" | "gpu" | "cpu" (JAX_PLATFORMS)
+    jax_platform: str = "unknown"          # plataforma detectada en runtime
+
+    def __post_init__(self) -> None:
+        if self.models is None:
+            self.models = ALL_MODEL_NAMES
+        if self.seed_list is None:
+            self.seed_list = (self.seed,)
+
+
+# ===========================================================================
+# Modelo de resultados canonicos y validacion
+# ===========================================================================
+
+@dataclass
+class CanonicalResult:
+    name: str
+    form: str
+    random: str
+    upper: List[str]
+    lower: List[str]
+    mundlak: List[str]
+    mundlak_vars: List[str]
+    est_length: str
+    lnL: float
+    k: int
+    bic: float
+    conv: int
+    message: str
+    nfe: int = 0
+    cache_hit: bool = False
+
+
+class CanonicalValidator:
+    """Valida los 5 modelos canonicos de TEST_Mario contra los datos reales.
+
+    Usa los pools canónicos definidos en TEST_Mario (UPPER_VARS, LOWER_VARS,
+    MUNDLAK_VARS) para evitar el bug de k=0 / lnL=-inf que aparecía al pasar
+    todas las 28 columnas elegibles.
+    """
+
+    def __init__(self, ctx: SearchContext, alpha: float = DEFAULT_ALPHA,
+                 stat_kind: str = "z", exempt: Tuple[str, ...] = (),
+                 cache: Optional[dict] = None, nfe: Optional[NFECounter] = None):
+        self.ctx = ctx
+        self.wm = wm
+        self.alpha = alpha
+        self.stat_kind = stat_kind
+        self.exempt = set(exempt)
+        self.cache = cache if cache is not None else {}
+        self.nfe = nfe if nfe is not None else NFECounter()
+
+    def validate(self, models: Sequence[str] = ALL_MODEL_NAMES) -> List[CanonicalResult]:
+        results: List[CanonicalResult] = []
+        for name in models:
+            try:
+                spec = self._canonical_spec(name)
+                key = self._cache_key(spec)
+                if key in self.cache:
+                    cached = self.cache[key]
+                    self.nfe.record_hit()
+                    results.append(cached)
+                    continue
+                fit = self._fit_spec(spec)
+                result = self._build_result(name, spec, fit)
+                self.cache[key] = result
+                self.nfe.record_real()
+                results.append(result)
+            except Exception as exc:  # pragma: no cover - defensa
+                results.append(CanonicalResult(
+                    name=name, form="", random="", upper=[], lower=[],
+                    mundlak=[], mundlak_vars=[], est_length="MLE",
+                    lnL=_NEG_INF, k=0, bic=_LARGE_BIC, conv=0,
+                    message=f"ERROR: {exc}", nfe=0, cache_hit=False,
+                ))
+        return results
+
+    def _canonical_spec(self, name: str) -> dict:
+        form_type, random_type = MODEL_FORM_RANDOM[name]
+        upper_pool = CANONICAL_UPPER_POOL
+        lower_pool = CANONICAL_LOWER_POOL
+        mundlak_pool = CANONICAL_MUNDLAK_POOL
+
+        spec = {
+            "name": name,
+            "form": form_type,          # string: "flat" | "hier"
+            "random": random_type,      # string: "none" | "both" | "elasticity" | "baseline"
+            "upper": list(upper_pool),
+            "lower": list(lower_pool),
+            "mundlak": list(mundlak_pool),
+            "mundlak_vars": list(mundlak_pool),
+            "est_length": "MLE",
         }
-    )
 
+        # FLAT usa LENGTH como offset (no en upper). HIER usa upper_pool en upper.
+        if name == "FLAT":
+            spec["upper"] = []
+            spec["lower"] = []
+            spec["form"] = "flat"
+            spec["random"] = "none"
+        elif name == "HIER":
+            spec["form"] = "hier"
+            spec["random"] = "none"
+            spec["upper"] = list(upper_pool)
+            spec["lower"] = []
+        # RE / RE_ELAST / RE_BASE: form="hier", random=correspondente, upper/lower = pools canonicos.
 
-def _load_cache(cache_file: Path) -> dict:
-    if cache_file.exists():
-        try:
-            with cache_file.open("rb") as fh:
-                return pickle.load(fh)
-        except Exception:
-            return {}
-    return {}
+        return spec
 
+    def _cache_key(self, spec: dict) -> str:
+        payload = json.dumps(spec, sort_keys=True)
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
-def _save_cache_atomic(cache: dict, cache_file: Path) -> None:
-    """Guarda el caché de forma atómica: escribe en .tmp y hace os.replace."""
-    tmp = cache_file.with_suffix(cache_file.suffix + ".tmp")
-    try:
-        with tmp.open("wb") as fh:
-            pickle.dump(cache, fh)
-        os.replace(tmp, cache_file)
-    except Exception as exc:  # noqa: BLE001
-        print(f"  [aviso] no se pudo escribir el cache de forma atomica: {exc}")
-
-
-def _warm_start(warm_fits: list, form: str, random: str):
-    same = [f for s, f in warm_fits if s.form == form and s.random == random]
-    if same:
-        return same[-1]
-    any_form = [f for s, f in warm_fits if s.form == form]
-    if any_form:
-        return any_form[-1]
-    return warm_fits[-1][1] if warm_fits else None
-
-
-def evaluate_spec(
-    spec: Spec,
-    ctx: dict,
-    cache: dict,
-    config: SearchConfig,
-    warm_fits: list,
-    upper_pool: tuple[str, ...],
-    lower_pool: tuple[str, ...],
-    mundlak_pool: tuple[str, ...],
-    cache_lock: Lock | None = None,
-) -> CandidateResult:
-    key = spec.canonical_key(ctx["fingerprint"])
-    if cache_lock is not None:
-        cache_lock.acquire()
-    try:
-        if key in cache:
-            res = cache[key]
-            if not res.cached:
-                res.cached = True
-                _save_cache_atomic(cache, config.cache_file)
-            return res
-    finally:
-        if cache_lock is not None:
-            cache_lock.release()
-
-    t_start = time.perf_counter()
-    f = None
-    try:
-        upper = tuple(v for v in spec.effective_upper() if v in ctx["df"].columns)
-        lower = tuple(v for v in spec.effective_lower() if v in ctx["df"].columns)
-        cols = list(upper) + list(lower)
-        n = ctx["n"]
-        if spec.est_length:
-            offset = np.zeros(n, dtype=float)
-        else:
-            offset = np.asarray(np.log(ctx["df"]["LENGTH"].to_numpy(dtype=float)))
-
-        W = (
-            jnp.asarray(ctx["df"][cols].to_numpy(dtype=float))
-            if cols
-            else jnp.zeros((n, 0))
-        )
-
-        m = wm.CountModel(
-            spec.label(),
-            spec.form,
-            spec.random,
-            upper=tuple(upper),
-            lower=tuple(lower),
-            W=W,
-            ln_aadt=ctx["ln_aadt"],
-            offset=offset,
-            route=ctx["route"],
-            n_routes=ctx["n_routes"],
-        )
-
-        prev = _warm_start(warm_fits, spec.form, spec.random)
-        f = wm.fit(
-            m,
-            ctx["y"],
-            prev=prev,
-            draws=ctx["draws"] if m.is_random else None,
-        )
-
-        params = parameter_inference(
-            f,
-            alpha=config.alpha,
-            stat_kind=config.stat_kind,
-            df_resid=n - m.k,
-        )
-        converged = bool(f.converged) and math.isfinite(f.lnL) and bool(
-            np.all(np.isfinite(f.theta))
-        )
-        k = int(m.k)
-        required = [p for p in params if p.parameter not in config.exempt]
-        all_req_sig = all(p.significant for p in required)
-        n_sig = sum(1 for p in required if p.significant)
-        n_insig = len(required) - n_sig
-        n_boundary = sum(1 for p in params if p.boundary)
-        feasible = converged and (k < n) and all_req_sig
-
-        bic = float(f.bic)
-        aic = float(f.aic)
-        if not converged or k >= n:
-            fitness = config.big + config.penalty_insig * n_insig
-        elif feasible:
-            fitness = bic
-        else:
-            fitness = bic + config.penalty_insig * n_insig
-
-        res = CandidateResult(
+    def _fit_spec(self, spec: dict):
+        return _fit_model(
             spec=spec,
-            key=key,
-            label=spec.label(),
-            converged=converged,
-            lnL=float(f.lnL),
-            k=k,
-            n=n,
-            n_routes=int(ctx["n_routes"]),
-            bic=bic,
-            aic=aic,
-            params=params,
-            n_significant=n_sig,
-            n_insignificant=n_insig,
-            n_boundary=n_boundary,
-            all_required_significant=all_req_sig,
-            feasible=feasible,
-            fitness=fitness,
-            elapsed_s=time.perf_counter() - t_start,
-            cached=False,
-            error=None,
-            theta=np.asarray(f.theta),
-            model_name=spec.label().split(" ")[0] if spec.name == "" else spec.name,
-        )
-        warm_fits.append((spec, f))
-    except Exception as exc:  # noqa: BLE001
-        res = CandidateResult(
-            spec=spec,
-            key=key,
-            label=spec.label(),
-            converged=False,
-            lnL=-np.inf,
-            k=0,
-            n=int(ctx["n"]),
-            n_routes=int(ctx["n_routes"]),
-            bic=np.inf,
-            aic=np.inf,
-            params=[],
-            n_significant=0,
-            n_insignificant=0,
-            n_boundary=0,
-            all_required_significant=False,
-            feasible=False,
-            fitness=config.big,
-            elapsed_s=time.perf_counter() - t_start,
-            cached=False,
-            error=repr(exc),
-            theta=None,
-            model_name="ERROR",
+            ctx=self.ctx,
+            upper_pool=CANONICAL_UPPER_POOL,
+            lower_pool=CANONICAL_LOWER_POOL,
+            mundlak_pool=CANONICAL_MUNDLAK_POOL,
         )
 
-    if cache_lock is not None:
-        cache_lock.acquire()
+    def _build_result(self, name: str, spec: dict, fit) -> CanonicalResult:
+        coef_table = wm.coef_table(fit)
+        lnL = float(getattr(fit, "lnL", np.nan)) if fit is not None else np.nan
+        k = int(getattr(fit.m, "k", 0)) if fit is not None else 0
+        bic = float(getattr(fit, "bic", np.nan)) if fit is not None else np.nan
+        conv = int(getattr(fit, "converged", 0)) if fit is not None else 0
+        message = str(getattr(fit, "message", "")) if fit is not None else ""
+        return CanonicalResult(
+            name=name, form=spec["form"], random=spec["random"],
+            upper=spec["upper"], lower=spec["lower"],
+            mundlak=spec["mundlak"], mundlak_vars=spec["mundlak_vars"],
+            est_length=spec["est_length"], lnL=lnL, k=k, bic=bic, conv=conv,
+            message=message, nfe=1, cache_hit=False,
+        )
+
+
+# ===========================================================================
+# Ajuste de un modelo NB2 usando la API de TEST_Mario (CountModel + fit)
+# ===========================================================================
+
+def _fit_model(spec: dict, ctx: SearchContext,
+               upper_pool: Tuple[str, ...],
+               lower_pool: Tuple[str, ...],
+               mundlak_pool: Tuple[str, ...]):
+    """Construye CountModel y llama a wm.fit de forma secuencial (JAX-safe).
+
+    La firma de TEST_Mario.CountModel es:
+        CountModel(name, form, random, upper, lower, W, ln_aadt, offset,
+                   route, n_routes)
+    donde form y random son STRINGS (no listas).
+    """
+    import pandas as pd
+
+    d = ctx.df
+    n = ctx.n
+
+    form_type = spec.get("form", "hier")
+    random_type = spec.get("random", "none")
+
+    upper = [v for v in spec.get("upper", []) if v in d.columns]
+    lower = [v for v in spec.get("lower", []) if v in d.columns]
+
+    # Columnas del nivel A (form). Para "flat" va LENGTH (offset), para "hier" van las upper.
+    form_cols: List[str] = []
+    if form_type == "flat":
+        form_cols = ["LENGTH"] if "LENGTH" in d.columns else []
+    else:
+        form_cols = [v for v in spec.get("form_cols", []) if v in d.columns]
+        if not form_cols:
+            form_cols = [v for v in upper if v in d.columns]
+
+    # est_length == "MLE" anade LNLENGTH como regresor del nivel A.
+    est_length = spec.get("est_length", "MLE")
+    if est_length == "MLE" and LENGTH_VAR in d.columns and LENGTH_VAR not in form_cols:
+        form_cols.append(LENGTH_VAR)
+
+    # Columnas de regresores W = upper seguido de lower (SIN dedup).
+    # CountModel espera exactamente nU + nL = len(upper) + len(lower) columnas:
+    # W[:, :nU] para nivel A y W[:, nU:] para nivel B. Hacer dedup rompe este
+    # conteo cuando una variable aparece en ambos pools.
+    cols: List[str] = [v for v in upper + lower if v in d.columns]
+    missing = [v for v in upper + lower if v not in d.columns]
+    if missing:
+        raise ValueError(f"Columnas no encontradas en datos: {missing}")
+
+    # Matriz de regresores W.
+    if cols:
+        W = wm.jnp.asarray(d[cols].to_numpy(dtype=float))
+    else:
+        W = wm.jnp.zeros((n, 0))
+
+    # Offset: ln(LENGTH) si NO se estima LENGTH como coeficiente.
+    if est_length == "MLE" and LENGTH_VAR in form_cols:
+        offset = wm.jnp.zeros(n, dtype=float)
+    else:
+        offset = wm.jnp.asarray(np.log(d["LENGTH"].to_numpy(dtype=float)))
+
+    m = wm.CountModel(
+        spec.get("name", "spec"),
+        form_type,
+        random_type,
+        upper=tuple(upper),
+        lower=tuple(lower),
+        W=W,
+        ln_aadt=ctx.ln_aadt,
+        offset=offset,
+        route=ctx.route,
+        n_routes=ctx.n_routes,
+    )
+
+    draws = ctx.draws if m.is_random else None
+
+    f = wm.fit(m, ctx.y, prev=None, draws=draws)
+    return f
+
+
+# ===========================================================================
+# Generador de especificaciones (subconjuntos sin materializar listas gigantes)
+# ===========================================================================
+
+class SpecGenerator:
+    """Generador perezoso de especificaciones válidas.
+
+    Evita materializar millones de combinaciones en memoria. Para exhaustive
+    genera combinaciones por tama~no (1..max_vars) usando itertools.combinations
+    que es un iterador, no una lista materializada.
+    """
+
+    def __init__(self, upper_pool: Sequence[str], lower_pool: Sequence[str],
+                 mundlak_pool: Sequence[str], max_vars: Optional[int],
+                 allowed_models: Sequence[str] = ALL_MODEL_NAMES,
+                 seed: int = DEFAULT_SEED):
+        self.upper_pool = list(upper_pool)
+        self.lower_pool = list(lower_pool)
+        self.mundlak_pool = list(mundlak_pool)
+        self.max_vars = max_vars
+        self.allowed_models = set(allowed_models)
+        self.rng = random.Random(seed)
+
+    def generate_all(self):
+        """Genera todas las especificaciones estructuralmente válidas.
+
+        Orden: FLAT, HIER, luego RE / RE_ELAST / RE_BASE por tama~nos
+        crecientes de combinaciones upper+lower+mundlak_vars.
+        """
+        for name in ("FLAT", "HIER"):
+            if name in self.allowed_models:
+                yield self._base_spec(name)
+
+        eligible = (self.upper_pool + self.lower_pool + self.mundlak_pool)
+        seen = set()
+        eligible_unique: List[str] = []
+        for c in eligible:
+            if c not in seen:
+                seen.add(c)
+                eligible_unique.append(c)
+
+        max_k = self.max_vars if self.max_vars is not None else len(eligible_unique)
+        max_k = max(0, min(max_k, len(eligible_unique)))
+
+        for name in ("RE", "RE_ELAST", "RE_BASE"):
+            if name not in self.allowed_models:
+                continue
+            for k in range(0, max_k + 1):
+                for combo in combinations(eligible_unique, k):
+                    yield self._re_spec(name, list(combo))
+
+    def _base_spec(self, name: str) -> dict:
+        form_type, random_type = MODEL_FORM_RANDOM[name]
+
+        if name == "FLAT":
+            spec = {
+                "name": name,
+                "form": "flat",
+                "random": "none",
+                "upper": [],
+                "lower": [],
+                "form_cols": ["LENGTH"],
+                "mundlak": list(CANONICAL_MUNDLAK_POOL),
+                "mundlak_vars": list(CANONICAL_MUNDLAK_POOL),
+                "est_length": "MLE",
+            }
+        elif name == "HIER":
+            spec = {
+                "name": name,
+                "form": "hier",
+                "random": "none",
+                "upper": list(CANONICAL_UPPER_POOL),
+                "lower": [],
+                "form_cols": list(CANONICAL_UPPER_POOL),
+                "mundlak": list(CANONICAL_MUNDLAK_POOL),
+                "mundlak_vars": list(CANONICAL_MUNDLAK_POOL),
+                "est_length": "MLE",
+            }
+        else:  # RE, RE_ELAST, RE_BASE
+            spec = {
+                "name": name,
+                "form": form_type,
+                "random": random_type,
+                "upper": list(CANONICAL_UPPER_POOL),
+                "lower": list(CANONICAL_LOWER_POOL),
+                "form_cols": list(CANONICAL_UPPER_POOL),
+                "mundlak": list(CANONICAL_MUNDLAK_POOL),
+                "mundlak_vars": list(CANONICAL_MUNDLAK_POOL),
+                "est_length": "MLE",
+            }
+        return spec
+
+    def _re_spec(self, name: str, combo: List[str]) -> dict:
+        form_type, random_type = MODEL_FORM_RANDOM[name]
+
+        upper = list(combo)
+        lower: List[str] = []
+        form_cols = list(CANONICAL_UPPER_POOL)
+
+        return {
+            "name": name,
+            "form": form_type,
+            "random": random_type,
+            "upper": upper,
+            "lower": lower,
+            "form_cols": form_cols,
+            "mundlak": list(CANONICAL_MUNDLAK_POOL),
+            "mundlak_vars": list(CANONICAL_MUNDLAK_POOL),
+            "est_length": "MLE",
+        }
+
+    @staticmethod
+    def spec_key(spec: dict) -> str:
+        """Clave canonica (SHA-256) para cache y deduplicacion."""
+        payload = json.dumps({
+            "name": spec["name"], "form": spec["form"], "random": spec["random"],
+            "upper": spec["upper"], "lower": spec["lower"],
+            "form_cols": spec.get("form_cols", []),
+            "mundlak": spec.get("mundlak", []),
+            "mundlak_vars": spec.get("mundlak_vars", []),
+            "est_length": spec.get("est_length", "MLE"),
+            "N_DRAWS": N_DRAWS, "SEED": SEED_JAX,
+        }, sort_keys=True)
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+# ===========================================================================
+# Cache con persistencia por lotes (no por iteracion ni por hit)
+# ===========================================================================
+
+class SpecCache:
+    """Cache de especificaciones con escritura atomica y por lotes.
+
+    - Lectura: acierto inmediato sin escritura.
+    - Escritura: se acumulan en memoria y se persisten en disco solo:
+        a) cada `flush_every` evaluaciones reales (si > 0), o
+        b) al cerrar (close()) / reinicio.
+    - Escritura atomica: write to temp + os.replace.
+    """
+
+    def __init__(self, path: Path, enabled: bool = True,
+                 flush_every: int = 0):
+        self.path = path
+        self.enabled = enabled
+        self.flush_every = flush_every
+        self._data: dict = {}
+        self._dirty = False
+        self._real_count_since_flush = 0
+        if enabled and path.exists():
+            try:
+                with open(path, "rb") as fh:
+                    self._data = pickle.load(fh)
+                if not isinstance(self._data, dict):
+                    self._data = {}
+            except Exception:
+                self._data = {}
+
+    def get(self, key: str) -> Optional[object]:
+        if not self.enabled:
+            return None
+        return self._data.get(key)
+
+    def put(self, key: str, value: object, count_real: bool = True) -> None:
+        if not self.enabled:
+            return
+        self._data[key] = value
+        self._dirty = True
+        if count_real:
+            self._real_count_since_flush += 1
+            if self.flush_every > 0 and \
+               self._real_count_since_flush >= self.flush_every:
+                self.flush()
+
+    def flush(self) -> None:
+        if not self.enabled or not self._dirty:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        with open(tmp, "wb") as fh:
+            pickle.dump(self._data, fh, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp, self.path)
+        self._dirty = False
+        self._real_count_since_flush = 0
+
+    def close(self) -> None:
+        self.flush()
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+
+# ===========================================================================
+# Ejecutor JAX seguro (secuencial, sin ThreadPoolExecutor sobre objetos JAX)
+# ===========================================================================
+
+class JAXSafeEvaluator:
+    """Ejecuta fit() de forma secuencial para evitar contencion de VRAM
+    y condiciones de carrera con JAX.
+
+    TEST_Mario usa JAX internamente; llamar a fit desde hilos concurrentes
+    puede saturar VRAM o generar race conditions. Este evaluador ejecuta
+    uno a uno, lo cual es seguro y determinista.
+    """
+
+    def __init__(self, ctx: SearchContext,
+                 cache: Optional[SpecCache] = None,
+                 nfe: Optional[NFECounter] = None,
+                 alpha: float = DEFAULT_ALPHA,
+                 stat_kind: str = "z",
+                 exempt: Tuple[str, ...] = ()):
+        self.ctx = ctx
+        self.cache = cache
+        self.nfe = nfe if nfe is not None else NFECounter()
+        self.alpha = alpha
+        self.stat_kind = stat_kind
+        self.exempt = set(exempt)
+
+    def evaluate(self, spec: dict,
+                 upper_pool: Tuple[str, ...],
+                 lower_pool: Tuple[str, ...],
+                 mundlak_pool: Tuple[str, ...]) -> Tuple[float, int, int, int, str, dict]:
+        """Evalua una especificacion y retorna
+        (lnL, k, bic, conv, message, coef_table).
+
+        Usa cache si está habilitado. Incrementa NFE solo en evaluaciones reales.
+        """
+        key = SpecGenerator.spec_key(spec)
+        if self.cache is not None:
+            cached = self.cache.get(key)
+            if cached is not None:
+                self.nfe.record_hit()
+                return (cached["lnL"], cached["k"], cached["bic"],
+                        cached["conv"], cached["message"],
+                        cached["coef_table"])
+
+        fit = _fit_model(spec, self.ctx, upper_pool, lower_pool, mundlak_pool)
+        self.nfe.record_real()
+
+        coef_table = wm.coef_table(fit)
+        lnL = float(getattr(fit, "lnL", np.nan))
+        k = int(getattr(fit.m, "k", 0))
+        bic = float(getattr(fit, "bic", np.nan))
+        conv = int(getattr(fit, "converged", 0))
+        message = str(getattr(fit, "message", ""))
+
+        result = (lnL, k, bic, conv, message, coef_table)
+
+        if self.cache is not None:
+            self.cache.put(key, {
+                "lnL": lnL, "k": k, "bic": bic, "conv": conv,
+                "message": message, "coef_table": coef_table,
+            })
+
+        return result
+
+
+# ===========================================================================
+# Funcion de fitness con penalidad graduada
+# ===========================================================================
+
+@dataclass
+class FitnessResult:
+    fitness: float          # menor es mejor (BIC con penalidad graduada)
+    bic: float              # BIC puro (para ranking y reporte)
+    lnL: float
+    k: int
+    conv: int
+    n_insig: int            # numero de parametros no significativos
+    p_max: float            # p-valor maximo (o 1.0 si ninguno)
+    penalty: float          # penalidad acumulada aplicada
+    message: str
+    coef_table: dict
+
+
+def compute_fitness(fit, alpha: float = DEFAULT_ALPHA,
+                    stat_kind: str = "z",
+                    exempt: Tuple[str, ...] = ()) -> FitnessResult:
+    """Calcula fitness con penalidad graduada.
+
+    - Si no convence o lnL no es finito: fitness = +inf (inviable estricto).
+    - Si hay parametros no significativos (fuera de `exempt`):
+        penalty = sum(max(0, p - alpha)) para cada parametro no significativo.
+        Esto da gradiente suave: cuanto mas lejos del umbral, mas penalidad.
+    - fitness = bic + penalty.
+    """
+    exempt_set = set(exempt)
     try:
-        cache[key] = res
-        _save_cache_atomic(cache, config.cache_file)
-    finally:
-        if cache_lock is not None:
-            cache_lock.release()
-    return res
+        coef_table = wm.coef_table(fit)
+    except Exception:
+        import pandas as _pd
+        coef_table = _pd.DataFrame(columns=["parameter", "estimate", "se",
+                                            "z", "p_value", "sig"])
+
+    lnL = float(getattr(fit, "lnL", np.nan))
+    k = int(getattr(fit, "k", 0))
+    bic = float(getattr(fit, "bic", np.nan))
+    conv = int(getattr(fit, "conv", 0))
+    message = str(getattr(fit, "message", ""))
+
+    # Inviable estricto: no converge o lnL/BIC no finitos.
+    if not _is_finite_number(lnL) or not _is_finite_number(bic) or conv != 1:
+        return FitnessResult(
+            fitness=float("inf"), bic=float("inf"), lnL=lnL, k=k, conv=conv,
+            n_insig=0, p_max=1.0, penalty=0.0,
+            message=f"inviable (conv={conv}, lnL={lnL}, bic={bic})",
+            coef_table=coef_table,
+        )
+
+    # Contar parametros no significativos (no exentos) y penalidad graduada.
+    # coef_table es un pd.DataFrame con columnas: parameter, estimate, se, z,
+    # p_value, sig (sig son estrellas de stars(p), no un booleano; usamos
+    # p_value y alpha para decidir significancia).
+    n_insig = 0
+    penalty = 0.0
+    p_max = 0.0
+    try:
+        for _, row in coef_table.iterrows():
+            param_name = str(row.get("parameter", ""))
+            if param_name in exempt_set:
+                continue
+            p_val = row.get("p_value", np.nan)
+            try:
+                p_val = float(p_val)
+            except (TypeError, ValueError):
+                p_val = np.nan
+            if not _is_finite_number(p_val):
+                # boundary (sigma < 1e-4) o sin error estandar:
+                # no significativo, penalidad maxima (p = 1).
+                n_insig += 1
+                penalty += max(0.0, 1.0 - alpha)
+                p_max = max(p_max, 1.0)
+                continue
+            sig = p_val <= alpha
+            if not sig:
+                n_insig += 1
+                penalty += max(0.0, p_val - alpha)
+            p_max = max(p_max, p_val)
+    except Exception:
+        pass
+
+    fitness = bic + penalty
+    return FitnessResult(
+        fitness=fitness, bic=bic, lnL=lnL, k=k, conv=conv,
+        n_insig=n_insig, p_max=p_max if p_max > 0 else 1.0,
+        penalty=penalty, message=message, coef_table=coef_table,
+    )
 
 
-# ════════════════════════════════════════════════════════════════════════════
-# Modelos canonicos de TEST_Mario.py (referencia de alineacion)
-# ════════════════════════════════════════════════════════════════════════════
+def evaluate_fitness(spec: dict, evaluator: JAXSafeEvaluator,
+                     upper_pool: Tuple[str, ...],
+                     lower_pool: Tuple[str, ...],
+                     mundlak_pool: Tuple[str, ...]) -> FitnessResult:
+    """Evalua una espec y devuelve FitnessResult (usa compute_fitness)."""
+    lnL, k, bic, conv, message, coef_table = evaluator.evaluate(
+        spec, upper_pool, lower_pool, mundlak_pool)
 
-def canonical_specs(models: tuple[str, ...] | None = None) -> list[Spec]:
-    """Especificaciones canonicas usando los pools de TEST_Mario.py.
+    class _FitLike:
+        pass
+    fl = _FitLike()
+    fl.lnL = lnL
+    fl.k = k
+    fl.bic = bic
+    fl.conv = conv
+    fl.message = message
+    return compute_fitness(fl, alpha=evaluator.alpha,
+                           stat_kind=evaluator.stat_kind,
+                           exempt=evaluator.exempt)
 
-    Usa UPPER_VARS y LOWER_VARS de TEST_Mario.py (no los 28 completos) para
-    garantizar k pequeno y convergencia confiable en la validacion inicial.
 
-    Parametros
-    ----------
-    models : tupla de nombres de modelo (ej. ("FLAT", "RE_ELAST")) o None
-        para incluir los 5 modelos canonicos.
+# ===========================================================================
+# Mutacion con progreso garantizado
+# ===========================================================================
+
+class Mutator:
+    """Operador de mutacion que nunca devuelve un estado identico.
+
+    Si una mutacion propuesta queda bloqueada por restricciones (max_vars,
+    modelo no permitido, etc.), se reintentan hasta N veces con configuraciones
+    distintas. Si todas fallan, se aplica una mutacion de fallback garantizada
+    (anadir/remover una variable) que sí cambia el estado.
     """
-    specs: list[Spec] = []
-    for name, form, random in MODEL_SPECS:
-        if models is not None and name not in models:
-            continue
-        specs.append(
-            Spec(form=form, random=random,
-                 upper=wm.UPPER_VARS, lower=wm.LOWER_VARS,
-                 name=f"{name} (canonico)")
-        )
-    return specs
 
+    def __init__(self, upper_pool: Sequence[str], lower_pool: Sequence[str],
+                 mundlak_pool: Sequence[str], max_vars: Optional[int],
+                 allowed_models: Sequence[str], seed: int = DEFAULT_SEED,
+                 max_attempts: int = 50):
+        self.upper_pool = list(upper_pool)
+        self.lower_pool = list(lower_pool)
+        self.mundlak_pool = list(mundlak_pool)
+        self.max_vars = max_vars
+        self.allowed_models = set(allowed_models)
+        self.rng = random.Random(seed)
+        self.max_attempts = max_attempts
+        self._all_eligible = self._unique(self.upper_pool + self.lower_pool +
+                                          self.mundlak_pool)
 
-def validate_canonical_models(
-    ctx: dict,
-    config: SearchConfig,
-    upper_pool: tuple[str, ...],
-    lower_pool: tuple[str, ...],
-    mundlak_pool: tuple[str, ...],
-    cache: dict,
-    warm_fits: list,
-    cache_lock: Lock,
-    models: tuple[str, ...] | None = None,
-) -> dict[str, CandidateResult]:
-    """Valida que los modelos canonicos seleccionados converjan antes de la
-    busqueda combinatoria.
+    @staticmethod
+    def _unique(seq: Sequence[str]) -> List[str]:
+        seen = set()
+        out = []
+        for x in seq:
+            if x not in seen:
+                seen.add(x)
+                out.append(x)
+        return out
 
-    Retorna un dict nombre -> CandidateResult. Si algun canonico no tiene
-    conv=1 y lnL finito, se imprime una advertencia pero se continua (el
-    usuario puede decidir ajustar pools o alpha).
+    def mutate(self, spec: dict) -> dict:
+        """Devuelve una copia mutada de `spec` que difiere del original."""
+        original_key = json.dumps(spec, sort_keys=True)
+        for _ in range(self.max_attempts):
+            candidate = self._attempt(spec)
+            if json.dumps(candidate, sort_keys=True) != original_key:
+                return candidate
+        # Fallback garantizado: toggle de una variable upper.
+        return self._fallback(spec)
 
-    Parametros
-    ----------
-    models : tupla de nombres de modelo o None para validar los 5.
-    """
-    results: dict[str, CandidateResult] = {}
-    canon_specs_list = canonical_specs(models=models)
-    for spec in canon_specs_list:
-        res = evaluate_spec(
-            spec, ctx, cache, config, warm_fits,
-            CANONICAL_UPPER_POOL, CANONICAL_LOWER_POOL, (),
-            cache_lock=cache_lock,
-        )
-        results[spec.name] = res
-        status = "OK" if (res.converged and math.isfinite(res.lnL)) else "FALLA"
-        print(
-            f"  CANON {spec.name:16s} k={res.k:2d} lnL={res.lnL:11.4f} "
-            f"BIC={res.bic:10.2f} conv={int(res.converged)} -> {status}"
-        )
-    return results
+    def _attempt(self, spec: dict) -> dict:
+        import copy
+        candidate = copy.deepcopy(spec)
+        op = self.rng.choice(["add_upper", "remove_upper", "toggle_mundlak",
+                              "switch_model", "perturb_random"])
 
-
-# ════════════════════════════════════════════════════════════════════════════
-# Operadores de vecindad (mutaciones del estado)
-# ════════════════════════════════════════════════════════════════════════════
-
-def random_spec(rng: np.random.Generator, pools: dict, max_vars: int | None,
-                allowed_models: tuple[tuple[str, str], ...] | None = None) -> Spec:
-    if allowed_models is not None:
-        form, random = allowed_models[rng.integers(0, len(allowed_models))]
-    else:
-        form = str(rng.choice(["flat", "hier"]))
-        random = "none" if form == "flat" else str(
-            rng.choice(["none", "both", "elasticity", "baseline"])
-        )
-    upper = tuple(sorted(v for v in pools["upper"] if rng.random() < 0.4))
-    lower = tuple(sorted(v for v in pools["lower"] if rng.random() < 0.4))
-    est_length = bool(rng.random() < 0.3)
-    mundlak = bool(rng.random() < 0.3) and bool(pools["mundlak"])
-    if mundlak:
-        kk = int(rng.integers(1, len(pools["mundlak"]) + 1))
-        mundlak_vars = tuple(
-            sorted(rng.choice(pools["mundlak"], size=kk, replace=False).tolist())
-        )
-    else:
-        mundlak_vars = ()
-    spec = Spec(
-        form=form, random=random, upper=upper, lower=lower,
-        est_length=est_length, mundlak=mundlak, mundlak_vars=mundlak_vars,
-    )
-    # Respetar max_vars: si se excede, recortar aleatoriamente.
-    if max_vars is not None and spec.total_vars() > max_vars:
-        # Elimina variables de upper/lower/mundlak_vars hasta cumplir.
-        all_upper = list(spec.upper)
-        all_lower = list(spec.lower)
-        all_mund = list(spec.mundlak_vars)
-        while spec.total_vars() > max_vars and (all_upper or all_lower or all_mund):
-            choice = rng.integers(0, 3)
-            if choice == 0 and all_upper:
-                all_upper.pop(int(rng.integers(0, len(all_upper))))
-            elif choice == 1 and all_lower:
-                all_lower.pop(int(rng.integers(0, len(all_lower))))
-            elif choice == 2 and all_mund:
-                all_mund.pop(int(rng.integers(0, len(all_mund))))
-        spec = Spec(
-            form=spec.form, random=spec.random,
-            upper=tuple(all_upper), lower=tuple(all_lower),
-            est_length=spec.est_length, mundlak=spec.mundlak,
-            mundlak_vars=tuple(all_mund),
-        )
-    return spec
-
-
-def mutate(spec: Spec, rng: np.random.Generator, pools: dict,
-           weights: dict, max_vars: int | None,
-           allowed_models: tuple[tuple[str, str], ...] | None = None) -> Spec:
-    move = str(
-        rng.choice(
-            list(weights),
-            p=np.array(list(weights.values())) / sum(weights.values()),
-        )
-    )
-
-    if move == "jump":
-        return random_spec(rng, pools, max_vars, allowed_models=allowed_models)
-
-    form, random = spec.form, spec.random
-    upper, lower = set(spec.upper), set(spec.lower)
-    mu = set(spec.mundlak_vars)
-    est_length, mundlak = spec.est_length, spec.mundlak
-
-    if move == "form":
-        if allowed_models is not None:
-            allowed_forms = set(f for f, _ in allowed_models)
-            new_form = "flat" if form == "hier" else "hier"
-            if new_form not in allowed_forms:
-                return spec  # rechaza: forma no permitida
-            form = new_form
-            if form == "flat":
-                random = "none"
-            elif random == "none":
-                allowed_randoms = [r for f, r in allowed_models if f == form]
-                random = str(rng.choice(allowed_randoms))
-        else:
-            form = "flat" if form == "hier" else "hier"
-            if form == "flat":
-                random = "none"
-            elif random == "none":
-                random = "both"
-    elif move == "random" and form == "hier":
-        if allowed_models is not None:
-            allowed_randoms = [r for f, r in allowed_models if f == form]
-            if random not in allowed_randoms:
-                return spec
-            idx = allowed_randoms.index(random)
-            random = allowed_randoms[(idx + 1) % len(allowed_randoms)]
-        else:
-            order = ["none", "both", "elasticity", "baseline"]
-            idx = order.index(random) if random in order else 0
-            random = order[(idx + 1) % len(order)]
-    elif move == "upper":
-        v = str(rng.choice(pools["upper"]))
-        if v in upper:
-            upper.discard(v)
-        else:
-            upper.add(v)
-    elif move == "lower":
-        v = str(rng.choice(pools["lower"]))
-        if v in lower:
-            lower.discard(v)
-        else:
-            lower.add(v)
-    elif move == "length":
-        est_length = not est_length
-    elif move == "mundlak":
-        mundlak = not mundlak
-        if mundlak and pools["mundlak"] and not mu:
-            mu.add(str(rng.choice(pools["mundlak"])))
-    elif move == "mundlak_var":
-        if not pools["mundlak"]:
-            return spec
-        v = str(rng.choice(pools["mundlak"]))
-        if mundlak:
-            if v in mu:
-                mu.discard(v)
-            else:
-                mu.add(v)
-        else:
-            mundlak = True
-            mu.add(v)
-
-    new_spec = Spec(
-        form=form, random=random,
-        upper=tuple(sorted(upper)), lower=tuple(sorted(lower)),
-        est_length=est_length, mundlak=mundlak,
-        mundlak_vars=tuple(sorted(mu)),
-    )
-    # Respetar max_vars después de la mutación.
-    if max_vars is not None and new_spec.total_vars() > max_vars:
-        return spec  # rechaza mutación que excede el límite
-    return new_spec
-
-
-# ════════════════════════════════════════════════════════════════════════════
-# Simulated Annealing
-# ════════════════════════════════════════════════════════════════════════════
-
-def _log_eval(res: CandidateResult, tag: str = "") -> None:
-    total = res.n_significant + res.n_insignificant
-    print(
-        f"{tag:>4} {res.label:<56} k={res.k:2d} lnL={res.lnL:11.4f} "
-        f"BIC={res.bic:10.2f} sig={res.n_significant}/{total} "
-        f"conv={int(res.converged)} feas={int(res.feasible)} "
-        f"{'(cached)' if res.cached else ''}"
-    )
-
-
-def simulated_annealing(ctx, pools, config, upper_pool, lower_pool,
-                        mundlak_pool, cache_lock: Lock,
-                        models: tuple[str, ...] | None = None):
-    rng = np.random.default_rng(config.seed)
-    cache = _load_cache(config.cache_file)
-    warm_fits: list = []
-    best_feasible: CandidateResult | None = None
-    best_overall: CandidateResult | None = None
-    evaluated: dict[str, CandidateResult] = {}
-
-    # Modelos permitidos como (form, random) para filtrar estados y mutaciones.
-    allowed_models = None
-    if models is not None:
-        allowed_models = tuple(
-            MODEL_CONFIG_MAP[name] for name in models if name in MODEL_CONFIG_MAP
-        )
-
-    # Cada semilla se genera con random_spec para respetar max_vars desde el
-    # arranque. Un estado inicial con todas las columnas del pool excedería
-    # max_vars y quedaria atascado (k >> n, lnL = -inf).
-    seeds = [random_spec(rng, pools, config.max_vars,
-                         allowed_models=allowed_models)
-             for _ in range(max(1, config.restarts))]
-
-    for spec0 in seeds:
-        cur = evaluate_spec(
-            spec0, ctx, cache, config, warm_fits,
-            upper_pool, lower_pool, mundlak_pool,
-            cache_lock=cache_lock,
-        )
-        evaluated[cur.key] = cur
-        _log_eval(cur, "INIT")
-        for r in (cur,):
-            if r.feasible and (best_feasible is None or r.bic < best_feasible.bic):
-                best_feasible = r
-            if best_overall is None or r.fitness < best_overall.fitness:
-                best_overall = r
-
-        T = config.t0
-        for it in range(config.iterations):
-            cand = mutate(cur.spec, rng, pools, config.move_weights,
-                          config.max_vars,
-                          allowed_models=allowed_models)
-            cand_res = evaluate_spec(
-                cand, ctx, cache, config, warm_fits,
-                upper_pool, lower_pool, mundlak_pool,
-                cache_lock=cache_lock,
-            )
-            evaluated[cand_res.key] = cand_res
-            _log_eval(cand_res, f"it{it + 1}")
-
-            accept = cand_res.fitness < cur.fitness
-            if not accept and T > 0:
-                accept = bool(
-                    rng.random()
-                    < math.exp((cur.fitness - cand_res.fitness) / max(T, 1e-12))
-                )
-            if accept:
-                cur = cand_res
-            T *= config.cooling
-
-            for r in (cur, cand_res):
-                if r.feasible and (best_feasible is None or r.bic < best_feasible.bic):
-                    best_feasible = r
-                if best_overall is None or r.fitness < best_overall.fitness:
-                    best_overall = r
-
-    return best_feasible, best_overall, evaluated
-
-
-# ════════════════════════════════════════════════════════════════════════════
-# Busqueda exhaustiva (grid search completo) por los 5 modelos
-# ════════════════════════════════════════════════════════════════════════════
-
-from itertools import combinations
-
-
-def _subsets(items: tuple[str, ...], max_size: int | None = None) -> list[tuple[str, ...]]:
-    """Genera todos los subconjuntos de `items` con tamaño <= max_size.
-
-    Si max_size es None, genera el conjunto potencia completo (solo seguro
-    para pools pequeños).
-    """
-    limit = len(items) if max_size is None else min(max_size, len(items))
-    out: list[tuple[str, ...]] = []
-    for r in range(0, limit + 1):
-        for combo in combinations(items, r):
-            out.append(combo)
-    return out
-
-
-def generate_all_specs_by_model(
-    pools: dict, upper_pool, lower_pool, mundlak_pool,
-    max_vars: int | None,
-    models: tuple[str, ...] | None = None,
-) -> list[Spec]:
-    """Genera especificaciones para los 5 modelos con control de max_vars.
-
-    Respeta la estructura de cada modelo:
-      * FLAT:  random="none", sin efectos aleatorios.
-      * HIER:  random="none", jerárquico sin efectos aleatorios.
-      * RE:    random="both", efectos aleatorios en baseline y elasticidad.
-      * RE_ELAST: random="elasticity", efecto aleatorio solo en elasticidad.
-      * RE_BASE: random="baseline", efecto aleatorio solo en baseline.
-
-    Parametros
-    ----------
-    models : tupla de nombres de modelo (ej. ("FLAT", "RE_ELAST")) o None
-        para incluir los 5 modelos.
-    """
-    specs: list[Spec] = []
-    if models is None:
-        model_configs = [
-            ("flat", "none"),
-            ("hier", "none"),
-            ("hier", "both"),
-            ("hier", "elasticity"),
-            ("hier", "baseline"),
-        ]
-    else:
-        model_configs = [
-            MODEL_CONFIG_MAP[name] for name in models if name in MODEL_CONFIG_MAP
-        ]
-
-    # Límite de tamaño para cada subconjunto individual cuando max_vars está
-    # activo. Ninguna parte individual puede exceder max_vars si la suma total
-    # debe ser <= max_vars.
-    cap = max_vars if max_vars is not None else None
-
-    for form, random in model_configs:
-        for upper in _subsets(upper_pool, cap):
-            remaining_after_upper = None if cap is None else cap - len(upper)
-            for lower in _subsets(lower_pool, remaining_after_upper):
-                remaining_after_lower = (
-                    None if remaining_after_upper is None
-                    else remaining_after_upper - len(lower)
-                )
-                for est_length in (False, True):
-                    for mundlak in (False, True):
-                        if mundlak:
-                            mundlak_opts = _subsets(
-                                mundlak_pool, remaining_after_lower
-                            )
-                        else:
-                            mundlak_opts = [()]
-                        for mundlak_vars in mundlak_opts:
-                            if mundlak and not mundlak_vars:
-                                continue
-                            spec = Spec(
-                                form=form, random=random,
-                                upper=upper, lower=lower,
-                                est_length=est_length,
-                                mundlak=mundlak,
-                                mundlak_vars=mundlak_vars,
-                            )
-                            if max_vars is not None and spec.total_vars() > max_vars:
-                                continue
-                            if spec.structural_ok(upper_pool, lower_pool, mundlak_pool):
-                                specs.append(spec)
-
-    return specs
-
-
-def _evaluate_batch(specs_batch, ctx, config, upper_pool, lower_pool,
-                    mundlak_pool, cache_lock: Lock) -> list[CandidateResult]:
-    """Evalúa un lote de specs (llamado por cada worker thread)."""
-    cache = _load_cache(config.cache_file)
-    warm_fits: list = []
-    results: list[CandidateResult] = []
-    for spec in specs_batch:
-        res = evaluate_spec(
-            spec, ctx, cache, config, warm_fits,
-            upper_pool, lower_pool, mundlak_pool,
-            cache_lock=cache_lock,
-        )
-        results.append(res)
-    return results
-
-
-def exhaustive_search(ctx, pools, config, upper_pool, lower_pool,
-                      mundlak_pool, cache_lock: Lock,
-                      models: tuple[str, ...] | None = None):
-    """Búsqueda exhaustiva (grid search) sobre los 5 modelos con max_vars."""
-    all_specs = generate_all_specs_by_model(
-        pools, upper_pool, lower_pool, mundlak_pool, config.max_vars,
-        models=models,
-    )
-    total = len(all_specs)
-    print(f"  Espacio exhaustivo: {total} especificaciones estructuralmente validas "
-          f"(max_vars={config.max_vars}).")
-    cache = _load_cache(config.cache_file)
-    warm_fits: list = []
-    best_feasible: CandidateResult | None = None
-    best_overall: CandidateResult | None = None
-    evaluated: dict[str, CandidateResult] = {}
-
-    if config.workers and config.workers > 1:
-        # Particionar specs en lotes para paralelismo con ThreadPoolExecutor.
-        batch_size = max(1, total // config.workers)
-        batches = [
-            all_specs[i:i + batch_size]
-            for i in range(0, total, batch_size)
-        ]
-        with ThreadPoolExecutor(max_workers=config.workers) as executor:
-            futures = [
-                executor.submit(
-                    _evaluate_batch, batch, ctx, config,
-                    upper_pool, lower_pool, mundlak_pool, cache_lock
-                )
-                for batch in batches
-            ]
-            for idx, future in enumerate(as_completed(futures), start=1):
-                batch_results = future.result()
-                for res in batch_results:
-                    evaluated[res.key] = res
-                    if res.feasible and (
-                        best_feasible is None or res.bic < best_feasible.bic
-                    ):
-                        best_feasible = res
-                    if best_overall is None or res.fitness < best_overall.fitness:
-                        best_overall = res
-                done = min(idx * batch_size, total)
-                feas_mark = "FEASIBLE" if any(r.feasible for r in batch_results) else ""
-                print(
-                    f"  [{done:4d}/{total}] lote procesado {feas_mark}"
-                )
-    else:
-        for idx, spec in enumerate(all_specs, start=1):
-            res = evaluate_spec(
-                spec, ctx, cache, config, warm_fits,
-                upper_pool, lower_pool, mundlak_pool,
-                cache_lock=cache_lock,
-            )
-            evaluated[res.key] = res
-
-            if res.feasible or idx % 25 == 0 or idx == total:
-                feas_mark = "FEASIBLE" if res.feasible else ""
-                print(
-                    f"  [{idx:4d}/{total}] {res.label:<62} "
-                    f"k={res.k:2d} lnL={res.lnL:11.4f} BIC={res.bic:10.2f} {feas_mark}"
-                )
-
-            if res.feasible and (best_feasible is None or res.bic < best_feasible.bic):
-                best_feasible = res
-            if best_overall is None or res.fitness < best_overall.fitness:
-                best_overall = res
-
-    n_feasible = sum(1 for r in evaluated.values() if r.feasible)
-    print(f"  Exhaustivo completado: {total} evaluadas, {n_feasible} factibles.")
-    return best_feasible, best_overall, evaluated
-
-
-# ════════════════════════════════════════════════════════════════════════════
-# Salidas: tabla comparativa y detalle parametro a parametro
-# ════════════════════════════════════════════════════════════════════════════
-
-def results_dataframe(evaluated: dict[str, CandidateResult]) -> pd.DataFrame:
-    rows = []
-    for res in evaluated.values():
-        total_req = res.n_significant + res.n_insignificant
-        rows.append(
-            dict(
-                spec=res.label,
-                model=res.model_name,
-                form=res.spec.form,
-                random=res.spec.random,
-                upper=", ".join(res.spec.upper) or "∅",
-                lower=", ".join(res.spec.lower) or "∅",
-                est_length=res.spec.est_length,
-                mundlak=res.spec.mundlak,
-                mundlak_vars=", ".join(res.spec.mundlak_vars) or "∅",
-                total_vars=res.spec.total_vars(),
-                n=res.n,
-                n_routes=res.n_routes,
-                k=res.k,
-                lnL=res.lnL,
-                aic=res.aic,
-                bic=res.bic,
-                n_significant=res.n_significant,
-                n_insignificant=res.n_insignificant,
-                n_boundary=res.n_boundary,
-                all_significant=res.all_required_significant,
-                converged=res.converged,
-                feasible=res.feasible,
-                min_p=res.min_p,
-                max_p=res.max_p,
-                fitness=res.fitness,
-                elapsed_s=res.elapsed_s,
-                cached=res.cached,
-                error=res.error or "",
-            )
-        )
-    df = pd.DataFrame(rows)
-    if len(df):
-        feas_bics = df.loc[df["feasible"], "bic"]
-        best_feasible_bic = float(feas_bics.min()) if len(feas_bics) else np.nan
-        df["delta_bic_vs_best_feasible"] = df["bic"] - best_feasible_bic
-        df = df.sort_values(["feasible", "bic"], ascending=[False, True]).reset_index(drop=True)
-        df.insert(0, "rank", range(1, len(df) + 1))
-    return df
-
-
-def parameters_longframe(evaluated: dict[str, CandidateResult]) -> pd.DataFrame:
-    rows = []
-    for res in evaluated.values():
-        for p in res.params:
-            rows.append(
-                dict(
-                    spec=res.label,
-                    model=res.model_name,
-                    feasible=res.feasible,
-                    bic=res.bic,
-                    parameter=p.parameter,
-                    estimate=p.estimate,
-                    se=p.se,
-                    z=p.z,
-                    p_value=p.p_value,
-                    significant=p.significant,
-                    boundary=p.boundary,
-                    log_scale=p.log_scale,
-                )
-            )
-    return pd.DataFrame(rows)
-
-
-def _df_to_markdown(df: pd.DataFrame, title: str) -> str:
-    def esc(x: str) -> str:
-        return str(x).replace("|", "\\|")
-
-    cols = [
-        "rank", "spec", "model", "form", "random", "upper", "lower", "k",
-        "total_vars", "lnL", "aic", "bic", "delta_bic_vs_best_feasible",
-        "n_significant", "n_insignificant", "n_boundary", "all_significant",
-        "converged", "feasible", "min_p", "max_p", "fitness",
-    ]
-    cols = [c for c in cols if c in df.columns]
-    lines = [f"# {title}", "", "Tabla comparativa ordenada por BIC (factibles primero).", ""]
-    lines.append("| " + " | ".join(esc(c) for c in cols) + " |")
-    lines.append("| " + " | ".join("---" for _ in cols) + " |")
-    for _, r in df.iterrows():
-        vals = []
-        for c in cols:
-            v = r[c]
-            if isinstance(v, float):
-                if c in ("lnL", "aic", "bic", "delta_bic_vs_best_feasible", "min_p", "max_p", "fitness"):
-                    vals.append(f"{v:,.4f}" if math.isfinite(v) else str(v))
-                elif c == "elapsed_s":
-                    vals.append(f"{v:.2f}")
+        if op == "add_upper":
+            pool = [c for c in self._all_eligible
+                    if c not in candidate["upper"]]
+            if pool and (self.max_vars is None or
+                         len(candidate["upper"]) < self.max_vars):
+                candidate["upper"].append(self.rng.choice(pool))
+                # Actualizar form_cols si es hier.
+                if candidate["form"] == "hier":
+                    fc = candidate.get("form_cols", [])
+                    if candidate["upper"][-1] not in fc:
+                        fc.append(candidate["upper"][-1])
+                        candidate["form_cols"] = fc
+        elif op == "remove_upper":
+            if candidate["upper"]:
+                removed = candidate["upper"].pop(self.rng.randrange(
+                    len(candidate["upper"])))
+                fc = candidate.get("form_cols", [])
+                candidate["form_cols"] = [f for f in fc if f != removed]
+        elif op == "toggle_mundlak":
+            if self.mundlak_pool:
+                var = self.rng.choice(self.mundlak_pool)
+                mv = candidate.get("mundlak_vars", [])
+                if var in mv:
+                    mv.remove(var)
                 else:
-                    vals.append(str(v))
+                    mv.append(var)
+                candidate["mundlak_vars"] = mv
+        elif op == "switch_model":
+            current = candidate["name"]
+            others = [m for m in self.allowed_models if m != current]
+            if others:
+                candidate["name"] = self.rng.choice(others)
+                candidate = self._reshape_for_model(candidate)
+        elif op == "perturb_random":
+            if self.lower_pool:
+                var = self.rng.choice(self.lower_pool)
+                if var in candidate["lower"]:
+                    candidate["lower"].remove(var)
+                else:
+                    candidate["lower"].append(var)
+
+        return candidate
+
+    def _reshape_for_model(self, spec: dict) -> dict:
+        """Ajusta form/random/upper/lower/form_cols al nuevo modelo."""
+        name = spec["name"]
+        form_type, random_type = MODEL_FORM_RANDOM[name]
+
+        if name == "FLAT":
+            spec["form"] = "flat"
+            spec["random"] = "none"
+            spec["upper"] = []
+            spec["lower"] = []
+            spec["form_cols"] = ["LENGTH"]
+        elif name == "HIER":
+            spec["form"] = "hier"
+            spec["random"] = "none"
+            spec["upper"] = list(CANONICAL_UPPER_POOL)
+            spec["lower"] = []
+            spec["form_cols"] = list(CANONICAL_UPPER_POOL)
+        else:  # RE, RE_ELAST, RE_BASE
+            spec["form"] = form_type
+            spec["random"] = random_type
+            spec["upper"] = list(CANONICAL_UPPER_POOL)
+            spec["lower"] = list(CANONICAL_LOWER_POOL)
+            spec["form_cols"] = list(CANONICAL_UPPER_POOL)
+
+        spec["mundlak"] = list(CANONICAL_MUNDLAK_POOL)
+        spec["mundlak_vars"] = list(CANONICAL_MUNDLAK_POOL)
+        return spec
+
+    def _fallback(self, spec: dict) -> dict:
+        """Mutacion de fallback que garantiza cambio de estado."""
+        import copy
+        candidate = copy.deepcopy(spec)
+        if candidate["upper"] and self.rng.random() < 0.5:
+            candidate["upper"].pop()
+            if candidate["form"] == "hier":
+                fc = candidate.get("form_cols", [])
+                if fc:
+                    fc.pop()
+                    candidate["form_cols"] = fc
+        else:
+            pool = [c for c in self._all_eligible
+                    if c not in candidate["upper"]]
+            if pool:
+                candidate["upper"].append(self.rng.choice(pool))
+                if candidate["form"] == "hier":
+                    fc = candidate.get("form_cols", [])
+                    fc.append(candidate["upper"][-1])
+                    candidate["form_cols"] = fc
+        return candidate
+
+
+# ===========================================================================
+# Busqueda Simulated Annealing con calibracion de temperatura
+# ===========================================================================
+
+@dataclass
+class IterationRecord:
+    iteration: int
+    restart: int
+    temperature: float
+    fitness: float
+    bic: float
+    accepted: bool
+    nfe_real: int
+    nfe_hits: int
+    timestamp: str
+
+
+@dataclass
+class SARunResult:
+    seed: int
+    best_spec: dict
+    best_fitness: float
+    best_bic: float
+    best_lnL: float
+    best_k: int
+    best_conv: int
+    best_n_insig: int
+    best_p_max: float
+    nfe: NFECounter
+    iterations: int
+    restarts: int
+    convergence: List[IterationRecord]  # historial por iteracion
+    t0_used: float
+    elapsed_seconds: float
+
+
+class SASearch:
+    """Simulated Annealing con temperatura auto-calibrada y seguimiento NFE."""
+
+    def __init__(self, config: SearchConfig,
+                 generator: SpecGenerator,
+                 evaluator: JAXSafeEvaluator,
+                 mutator: Mutator,
+                 upper_pool: Tuple[str, ...],
+                 lower_pool: Tuple[str, ...],
+                 mundlak_pool: Tuple[str, ...]):
+        self.config = config
+        self.generator = generator
+        self.evaluator = evaluator
+        self.mutator = mutator
+        self.upper_pool = upper_pool
+        self.lower_pool = lower_pool
+        self.mundlak_pool = mundlak_pool
+
+    def run(self, seed: int) -> SARunResult:
+        rng = random.Random(seed)
+        rng_spec = random.Random(seed + 1)
+
+        # --- Calibracion de temperatura desde muestras de Delta-fitness ---
+        t0 = self.config.t0
+        if t0 <= 0:
+            t0 = self._calibrate_t0(rng_spec)
+
+        # Estado inicial: espec valida aleatoria del generador.
+        all_specs = list(self.generator.generate_all())
+        if not all_specs:
+            raise RuntimeError("El generador produjo 0 especificaciones.")
+        current_spec = rng.choice(all_specs)
+        current_fit = self._evaluate_spec(current_spec)
+        current_fitness = current_fit.fitness
+
+        best_spec = dict(current_spec)
+        best_fitness = current_fitness
+        best_fit = current_fit
+
+        convergence: List[IterationRecord] = []
+        nfe_at_start = self.evaluator.nfe.total
+
+        temperature = t0
+
+        for restart in range(self.config.restarts):
+            # Reiniciar estado a mejor conocido (o aleatorio en restart > 0).
+            if restart > 0 and rng.random() < 0.3:
+                current_spec = rng.choice(all_specs)
+                current_fit = self._evaluate_spec(current_spec)
+                current_fitness = current_fit.fitness
             else:
-                vals.append(esc(v))
-        lines.append("| " + " | ".join(vals) + " |")
-    lines.append("")
-    return "\n".join(lines)
+                current_spec = dict(best_spec)
+                current_fit = best_fit
+                current_fitness = best_fitness
+
+            for it in range(self.config.iterations):
+                iter_global = restart * self.config.iterations + it
+
+                # Propuesta de vecino.
+                neighbor_spec = self.mutator.mutate(current_spec)
+                # Garantizar que no sea idéntico (defensa adicional).
+                guard = 0
+                while json.dumps(neighbor_spec, sort_keys=True) == \
+                      json.dumps(current_spec, sort_keys=True) and guard < 10:
+                    neighbor_spec = self.mutator.mutate(current_spec)
+                    guard += 1
+
+                neighbor_fit = self._evaluate_spec(neighbor_spec)
+                neighbor_fitness = neighbor_fit.fitness
+
+                delta = neighbor_fitness - current_fitness
+                accepted = False
+                if delta <= 0:
+                    accepted = True
+                elif temperature > 0:
+                    prob = math.exp(-delta / temperature)
+                    accepted = rng.random() < prob
+
+                if accepted:
+                    current_spec = neighbor_spec
+                    current_fit = neighbor_fit
+                    current_fitness = neighbor_fitness
+                    if current_fitness < best_fitness:
+                        best_fitness = current_fitness
+                        best_fit = neighbor_fit
+                        best_spec = dict(current_spec)
+
+                # Enfriamiento geometrico.
+                temperature *= self.config.cooling
+
+                convergence.append(IterationRecord(
+                    iteration=iter_global,
+                    restart=restart,
+                    temperature=temperature,
+                    fitness=current_fitness,
+                    bic=current_fit.bic,
+                    accepted=accepted,
+                    nfe_real=self.evaluator.nfe.real_evaluations,
+                    nfe_hits=self.evaluator.nfe.cache_hits,
+                    timestamp=datetime.now(timezone.utc).isoformat(),
+                ))
+
+        elapsed = 0.0  # se rellena por el orquestador
+        nfe = NFECounter(
+            real_evaluations=self.evaluator.nfe.real_evaluations -
+            nfe_at_start,
+            cache_hits=self.evaluator.nfe.cache_hits,
+        )
+
+        return SARunResult(
+            seed=seed,
+            best_spec=best_spec,
+            best_fitness=best_fitness,
+            best_bic=best_fit.bic,
+            best_lnL=best_fit.lnL,
+            best_k=best_fit.k,
+            best_conv=best_fit.conv,
+            best_n_insig=best_fit.n_insig,
+            best_p_max=best_fit.p_max,
+            nfe=nfe,
+            iterations=self.config.iterations,
+            restarts=self.config.restarts,
+            convergence=convergence,
+            t0_used=t0,
+            elapsed_seconds=elapsed,
+        )
+
+    def _evaluate_spec(self, spec: dict) -> FitnessResult:
+        return evaluate_fitness(spec, self.evaluator,
+                                self.upper_pool, self.lower_pool,
+                                self.mundlak_pool)
+
+    def _calibrate_t0(self, rng: random.Random) -> float:
+        """Estima T0 a partir de la desviacion estandar de Delta-fitness.
+
+        Muestra pares de especificaciones aleatorias vecinas y calcula
+        |delta_fitness|. T0 se ajusta para que la aceptacion inicial de
+        movimientos peores sea ~0.8 (estandar en SA).
+        """
+        all_specs = list(self.generator.generate_all())
+        if len(all_specs) < 2:
+            return 20.0
+
+        deltas: List[float] = []
+        for _ in range(self.config.calib_samples):
+            s1 = rng.choice(all_specs)
+            s2 = self.mutator.mutate(s1)
+            f1 = self._evaluate_spec(s1).fitness
+            f2 = self._evaluate_spec(s2).fitness
+            deltas.append(abs(f2 - f1))
+
+        if not deltas:
+            return 20.0
+        sigma = float(np.std(deltas)) if len(deltas) > 1 else float(deltas[0])
+        if sigma <= 0:
+            return 20.0
+        # P(aceptar peor) = exp(-delta / T) ~= 0.8 => T = -delta / ln(0.8)
+        median_delta = float(np.median(deltas))
+        t0 = -median_delta / math.log(0.8)
+        return max(t0, 1.0)
 
 
-def write_outputs(df, params_df, out_dir: Path, title: str) -> dict[str, Path]:
+# ===========================================================================
+# Busqueda exhaustiva basada en generador (sin listas gigantes)
+# ===========================================================================
+
+@dataclass
+class ExhaustiveResult:
+    best_spec: dict
+    best_fitness: float
+    best_bic: float
+    best_lnL: float
+    best_k: int
+    best_conv: int
+    total_evaluated: int
+    cache_hits: int
+    elapsed_seconds: float
+
+
+class ExhaustiveSearch:
+    """Busqueda exhaustiva por generador perezoso.
+
+    No materializa todas las combinaciones; itera sobre el generador y
+    descarta inviables rapidamente. Adecuado para espacios de hasta cientos
+    de miles de especificaciones con flush de cache periodico.
+    """
+
+    def __init__(self, config: SearchConfig,
+                 generator: SpecGenerator,
+                 evaluator: JAXSafeEvaluator,
+                 upper_pool: Tuple[str, ...],
+                 lower_pool: Tuple[str, ...],
+                 mundlak_pool: Tuple[str, ...]):
+        self.config = config
+        self.generator = generator
+        self.evaluator = evaluator
+        self.upper_pool = upper_pool
+        self.lower_pool = lower_pool
+        self.mundlak_pool = mundlak_pool
+
+    def run(self) -> ExhaustiveResult:
+        best_spec: Optional[dict] = None
+        best_fitness = float("inf")
+        best_fit: Optional[FitnessResult] = None
+        total = 0
+        t_start = time.perf_counter()
+
+        for spec in self.generator.generate_all():
+            fit = evaluate_fitness(spec, self.evaluator,
+                                   self.upper_pool, self.lower_pool,
+                                   self.mundlak_pool)
+            total += 1
+            if fit.fitness < best_fitness:
+                best_fitness = fit.fitness
+                best_fit = fit
+                best_spec = dict(spec)
+
+        elapsed = time.perf_counter() - t_start
+        if best_fit is None:
+            best_fit = FitnessResult(
+                fitness=float("inf"), bic=float("inf"), lnL=float("nan"),
+                k=0, conv=0, n_insig=0, p_max=1.0, penalty=0.0,
+                message="no specs evaluated", coef_table={},
+            )
+        return ExhaustiveResult(
+            best_spec=best_spec if best_spec is not None else {},
+            best_fitness=best_fitness,
+            best_bic=best_fit.bic,
+            best_lnL=best_fit.lnL,
+            best_k=best_fit.k,
+            best_conv=best_fit.conv,
+            total_evaluated=total,
+            cache_hits=self.evaluator.nfe.cache_hits,
+            elapsed_seconds=elapsed,
+        )
+
+
+# ===========================================================================
+# Orquestador multi-semilla con estadisticas agregadas
+# ===========================================================================
+
+@dataclass
+class SearchSummary:
+    mode: str
+    n_seeds: int
+    seeds: Tuple[int, ...]
+    best_overall_fitness: float
+    best_overall_bic: float
+    best_overall_spec: dict
+    median_bic: float
+    iqr_bic: Tuple[float, float]  # (Q1, Q3)
+    worst_bic: float
+    mean_nfe_real: float
+    total_cache_hits: int
+    convergence_by_seed: Dict[int, List[IterationRecord]]
+    elapsed_seconds: float
+
+
+class MultiSeedOrchestrator:
+    """Ejecuta varias corridas con diferentes semillas y agrega estadisticas."""
+
+    def __init__(self, config: SearchConfig,
+                 generator: SpecGenerator,
+                 evaluator: JAXSafeEvaluator,
+                 mutator: Optional[Mutator] = None,
+                 upper_pool: Tuple[str, ...] = DEFAULT_UPPER_POOL,
+                 lower_pool: Tuple[str, ...] = DEFAULT_LOWER_POOL,
+                 mundlak_pool: Tuple[str, ...] = DEFAULT_MUNDLAK_POOL):
+        self.config = config
+        self.generator = generator
+        self.evaluator = evaluator
+        self.mutator = mutator
+        self.upper_pool = upper_pool
+        self.lower_pool = lower_pool
+        self.mundlak_pool = mundlak_pool
+
+    def run(self) -> Tuple[SearchSummary, List[SARunResult]]:
+        if self.config.mode == "sa":
+            return self._run_sa_multi()
+        else:
+            return self._run_exhaustive()
+
+    def _run_sa_multi(self) -> Tuple[SearchSummary, List[SARunResult]]:
+        runs: List[SARunResult] = []
+        t_start = time.perf_counter()
+
+        for seed in self.config.seed_list:
+            search = SASearch(self.config, self.generator, self.evaluator,
+                              self.mutator,
+                              self.upper_pool, self.lower_pool,
+                              self.mundlak_pool)
+            run = search.run(seed)
+            runs.append(run)
+            # Flush periodico de cache entre semillas.
+            if self.config.cache_flush_every > 0 and \
+               self.evaluator.cache is not None:
+                self.evaluator.cache.flush()
+
+        bic_values = [r.best_bic for r in runs if _is_finite_number(r.best_bic)]
+        if bic_values:
+            bic_values.sort()
+            best_bic = bic_values[0]
+            worst_bic = bic_values[-1]
+            median_bic = float(np.median(bic_values))
+            q1 = float(np.percentile(bic_values, 25))
+            q3 = float(np.percentile(bic_values, 75))
+        else:
+            best_bic = float("inf")
+            worst_bic = float("inf")
+            median_bic = float("inf")
+            q1 = q3 = float("inf")
+
+        best_run = min(runs, key=lambda r: r.best_bic) if runs else None
+        best_spec = best_run.best_spec if best_run else {}
+
+        convergence_by_seed: Dict[int, List[IterationRecord]] = {}
+        for r in runs:
+            convergence_by_seed[r.seed] = r.convergence
+
+        summary = SearchSummary(
+            mode="sa",
+            n_seeds=len(self.config.seed_list),
+            seeds=tuple(self.config.seed_list),
+            best_overall_fitness=best_run.best_fitness if best_run else float("inf"),
+            best_overall_bic=best_bic,
+            best_overall_spec=best_spec,
+            median_bic=median_bic,
+            iqr_bic=(q1, q3),
+            worst_bic=worst_bic,
+            mean_nfe_real=float(np.mean([r.nfe.real_evaluations for r in runs])) if runs else 0.0,
+            total_cache_hits=sum(r.nfe.cache_hits for r in runs),
+            convergence_by_seed=convergence_by_seed,
+            elapsed_seconds=time.perf_counter() - t_start,
+        )
+        return summary, runs
+
+    def _run_exhaustive(self) -> Tuple[SearchSummary, List[SARunResult]]:
+        search = ExhaustiveSearch(self.config, self.generator, self.evaluator,
+                                  self.upper_pool, self.lower_pool,
+                                  self.mundlak_pool)
+        result = search.run()
+
+        summary = SearchSummary(
+            mode="exhaustive",
+            n_seeds=1,
+            seeds=(self.config.seed,),
+            best_overall_fitness=result.best_fitness,
+            best_overall_bic=result.best_bic,
+            best_overall_spec=result.best_spec,
+            median_bic=result.best_bic,
+            iqr_bic=(result.best_bic, result.best_bic),
+            worst_bic=result.best_bic,
+            mean_nfe_real=float(result.total_evaluated),
+            total_cache_hits=result.cache_hits,
+            convergence_by_seed={self.config.seed: []},
+            elapsed_seconds=result.elapsed_seconds,
+        )
+        return summary, []
+
+
+# ===========================================================================
+# Escritura de salidas (CSV y Markdown) con trazabilidad NFE y convergencia
+# ===========================================================================
+
+def _spec_to_row(spec: dict, prefix: str = "") -> dict:
+    return {
+        f"{prefix}name": spec.get("name", ""),
+        f"{prefix}form": spec.get("form", ""),
+        f"{prefix}random": spec.get("random", ""),
+        f"{prefix}upper": "|".join(spec.get("upper", [])),
+        f"{prefix}lower": "|".join(spec.get("lower", [])),
+        f"{prefix}form_cols": "|".join(spec.get("form_cols", [])),
+        f"{prefix}mundlak": "|".join(spec.get("mundlak", [])),
+        f"{prefix}mundlak_vars": "|".join(spec.get("mundlak_vars", [])),
+        f"{prefix}est_length": spec.get("est_length", ""),
+    }
+
+
+def write_csv_outputs(out_dir: Path, summary: SearchSummary,
+                      runs: List[SARunResult],
+                      canonical_results: List[CanonicalResult],
+                      config: SearchConfig,
+                      nfe_global: NFECounter) -> List[Path]:
+    """Escribe todos los CSV de salida y retorna las rutas escritas."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    paths = {}
-    paths["results_csv"] = out_dir / "mh_search_full32_results.csv"
-    df.to_csv(paths["results_csv"], index=False)
-    paths["results_md"] = out_dir / "mh_search_full32_results.md"
-    paths["results_md"].write_text(_df_to_markdown(df, title), encoding="utf-8")
-    paths["params_csv"] = out_dir / "mh_search_full32_parameters.csv"
-    params_df.to_csv(paths["params_csv"], index=False)
-    # Tablas por modelo (se omiten modelos sin nombre o con error)
-    if len(df) and "model" in df.columns:
-        for model_name in sorted(
-            m for m in df["model"].dropna().unique()
-            if m and m not in ("", "ERROR")
-        ):
-            sub = df[df["model"] == model_name].copy()
-            if len(sub):
-                sub_md = out_dir / f"mh_search_full32_results_{model_name}.md"
-                sub_md.write_text(
-                    _df_to_markdown(
-                        sub,
-                        f"Resultados por modelo: {model_name}",
-                    ),
-                    encoding="utf-8",
-                )
-                paths[f"results_md_{model_name}"] = sub_md
-    return paths
+    written: List[Path] = []
+
+    # 1) Resumen de corridas (multi-semilla).
+    rows = []
+    for r in runs:
+        rows.append({
+            "seed": r.seed,
+            "best_bic": r.best_bic,
+            "best_fitness": r.best_fitness,
+            "best_lnL": r.best_lnL,
+            "best_k": r.best_k,
+            "best_conv": r.best_conv,
+            "nfe_real": r.nfe.real_evaluations,
+            "nfe_hits": r.nfe.cache_hits,
+            "t0_used": r.t0_used,
+            "iterations": r.iterations,
+            "restarts": r.restarts,
+            "elapsed_seconds": r.elapsed_seconds,
+        })
+    if rows:
+        path = out_dir / "mh_search_runs_summary.csv"
+        _write_csv(path, rows)
+        written.append(path)
+
+    # 2) Mejor especificacion por corrida (detalle).
+    detail_rows = []
+    for r in runs:
+        row = {"seed": r.seed, "best_bic": r.best_bic,
+               "best_fitness": r.best_fitness}
+        row.update(_spec_to_row(r.best_spec, "best_"))
+        detail_rows.append(row)
+    if detail_rows:
+        path = out_dir / "mh_search_best_specs.csv"
+        _write_csv(path, detail_rows)
+        written.append(path)
+
+    # 3) Modelos canonicos.
+    canon_rows = []
+    for c in canonical_results:
+        row = {
+            "name": c.name, "lnL": c.lnL, "k": c.k, "bic": c.bic,
+            "conv": c.conv, "nfe": c.nfe, "cache_hit": int(c.cache_hit),
+            "message": c.message,
+        }
+        row.update(_spec_to_row({
+            "form": c.form, "random": c.random, "upper": c.upper,
+            "lower": c.lower, "mundlak": c.mundlak,
+            "mundlak_vars": c.mundlak_vars, "est_length": c.est_length,
+            "name": c.name,
+        }))
+        canon_rows.append(row)
+    if canon_rows:
+        path = out_dir / "mh_search_canonical.csv"
+        _write_csv(path, canon_rows)
+        written.append(path)
+
+    # 4) NFE global y estadisticas agregadas.
+    agg_rows = [{
+        "mode": config.mode,
+        "n_seeds": config.n_seeds,
+        "nfe_real_global": nfe_global.real_evaluations,
+        "nfe_hits_global": nfe_global.cache_hits,
+        "nfe_hit_rate": nfe_global.hit_rate,
+        "best_overall_bic": summary.best_overall_bic,
+        "median_bic": summary.median_bic,
+        "iqr_q1": summary.iqr_bic[0],
+        "iqr_q3": summary.iqr_bic[1],
+        "worst_bic": summary.worst_bic,
+        "elapsed_seconds": summary.elapsed_seconds,
+    }]
+    path = out_dir / "mh_search_aggregate.csv"
+    _write_csv(path, agg_rows)
+    written.append(path)
+
+    # 5) Curvas de convergencia (una fila por iteracion, por semilla).
+    conv_rows = []
+    for seed, records in summary.convergence_by_seed.items():
+        for rec in records:
+            conv_rows.append({
+                "seed": seed,
+                "iteration": rec.iteration,
+                "restart": rec.restart,
+                "temperature": rec.temperature,
+                "fitness": rec.fitness,
+                "bic": rec.bic,
+                "accepted": int(rec.accepted),
+                "nfe_real_cumulative": rec.nfe_real,
+                "nfe_hits_cumulative": rec.nfe_hits,
+                "timestamp": rec.timestamp,
+            })
+    if conv_rows:
+        path = out_dir / "mh_search_convergence.csv"
+        _write_csv(path, conv_rows)
+        written.append(path)
+
+    return written
 
 
-# ════════════════════════════════════════════════════════════════════════════
-# Flujo principal
-# ════════════════════════════════════════════════════════════════════════════
+def _write_csv(path: Path, rows: List[dict]) -> None:
+    if not rows:
+        return
+    import csv
+    fieldnames = list(rows[0].keys())
+    with open(path, "w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
 
-def run_search(
-    mode: str = "sa",
-    iterations: int = 40,
-    restarts: int = 2,
-    alpha: float = DEFAULT_ALPHA,
-    stat_kind: str = "z",
-    exempt: tuple[str, ...] = (),
-    seed: int = 20261211,
-    out_dir: str | Path = "mh_search_full32_output",
-    cache_file: str | Path = "mh_search_full32_cache.pkl",
-    no_cache: bool = False,
-    data_source: str = wm.DATA_URL,
-    upper_pool: tuple[str, ...] = DEFAULT_UPPER_POOL,
-    lower_pool: tuple[str, ...] = DEFAULT_LOWER_POOL,
-    mundlak_pool: tuple[str, ...] = DEFAULT_MUNDLAK_POOL,
-    max_vars: int | None = DEFAULT_MAX_VARS,
-    workers: int = 1,
-    show_top: int = 15,
-    validate_canonical: bool = True,
-    models: tuple[str, ...] | None = None,
-) -> dict:
-    # Si no se pasa models explícitamente, usar RUN_MODELS (diccionario de
-    # booleanos editables dentro del archivo). El CLI con --models tiene
-    # prioridad si se pasa.
+
+def write_markdown_outputs(out_dir: Path, summary: SearchSummary,
+                           runs: List[SARunResult],
+                           canonical_results: List[CanonicalResult],
+                           config: SearchConfig,
+                           nfe_global: NFECounter) -> List[Path]:
+    """Escribe el reporte Markdown principal y retorna rutas escritas."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    written: List[Path] = []
+
+    lines: List[str] = []
+    lines.append("# Busqueda Metaheuristica NB2 - Washington (Refactorizada)")
+    lines.append("")
+    lines.append(f"- Fecha: {datetime.now(timezone.utc).isoformat()}")
+    lines.append(f"- Dispositivo JAX: `{config.jax_platform}` (solicitado: `{config.device}`)")
+    lines.append(f"- Modo: `{config.mode}`")
+    lines.append(f"- Semillas: `{', '.join(str(s) for s in config.seed_list)}`")
+    lines.append(f"- Numero de corridas: `{config.n_seeds}`")
+    lines.append(f"- Alpha: `{config.alpha}` | Stat kind: `{config.stat_kind}`")
+    lines.append(f"- Exentos: `{', '.join(config.exempt) if config.exempt else 'ninguno'}`")
+    lines.append(f"- Max vars: `{config.max_vars if config.max_vars is not None else 'ilimitado'}`")
+    lines.append(f"- Pools upper: `{', '.join(config.upper_pool)}`")
+    lines.append(f"- Pools lower: `{', '.join(config.lower_pool)}`")
+    lines.append(f"- Pools mundlak: `{', '.join(config.mundlak_pool)}`")
+    lines.append("")
+
+    # Resumen agregado.
+    lines.append("## Resumen agregado (multi-semilla)")
+    lines.append("")
+    lines.append(f"- Mejor BIC overall: `{summary.best_overall_bic:.4f}`")
+    lines.append(f"- Mediana BIC: `{summary.median_bic:.4f}`")
+    lines.append(f"- IQR (Q1-Q3): `({summary.iqr_bic[0]:.4f}, {summary.iqr_bic[1]:.4f})`")
+    lines.append(f"- Peor BIC: `{summary.worst_bic:.4f}`")
+    lines.append(f"- NFE reales (global): `{nfe_global.real_evaluations}`")
+    lines.append(f"- Cache hits (global): `{nfe_global.cache_hits}`")
+    lines.append(f"- Tasa de aciertos cache: `{nfe_global.hit_rate:.3f}`")
+    lines.append(f"- Tiempo transcurrido: `{summary.elapsed_seconds:.2f} s`")
+    lines.append("")
+
+    # Mejores especificaciones por corrida.
+    lines.append("## Mejor especificacion por corrida")
+    lines.append("")
+    lines.append("| Seed | BIC | Fitness | lnL | k | conv | NFE real | NFE hit | T0 usado |")
+    lines.append("|------|-----|---------|-----|---|------|----------|---------|----------|")
+    for r in runs:
+        lines.append(f"| {r.seed} | {r.best_bic:.4f} | {r.best_fitness:.4f} | "
+                     f"{r.best_lnL:.4f} | {r.best_k} | {r.best_conv} | "
+                     f"{r.nfe.real_evaluations} | {r.nfe.cache_hits} | "
+                     f"{r.t0_used:.2f} |")
+    lines.append("")
+
+    # Mejor overall.
+    lines.append("## Mejor especificacion overall")
+    lines.append("")
+    if summary.best_overall_spec:
+        lines.append("| Campo | Valor |")
+        lines.append("|-------|-------|")
+        lines.append(f"| Modelo | `{summary.best_overall_spec.get('name', '')}` |")
+        lines.append(f"| BIC | `{summary.best_overall_bic:.4f}` |")
+        lines.append(f"| Fitness | `{summary.best_overall_fitness:.4f}` |")
+        for key in ("form", "random", "upper", "lower", "mundlak", "mundlak_vars"):
+            val = summary.best_overall_spec.get(key, [])
+            lines.append(f"| {key} | `{' | '.join(val) if val else '-'}` |")
+    lines.append("")
+
+    # Modelos canonicos.
+    lines.append("## Modelos canonicos (validacion obligatoria)")
+    lines.append("")
+    lines.append("| Modelo | lnL | k | BIC | conv | NFE | Cache hit | Mensaje |")
+    lines.append("|--------|-----|---|-----|------|-----|-----------|---------|")
+    for c in canonical_results:
+        lines.append(f"| {c.name} | {c.lnL:.4f} | {c.k} | {c.bic:.4f} | "
+                     f"{c.conv} | {c.nfe} | {int(c.cache_hit)} | {c.message} |")
+    lines.append("")
+
+    # Curvas de convergencia (resumen por semilla).
+    lines.append("## Convergencia por semilla (ultimo registro por corrida)")
+    lines.append("")
+    lines.append("| Seed | Iteraciones | BIC final | Fitness final | NFE real |")
+    lines.append("|------|-------------|-----------|---------------|----------|")
+    for seed, records in summary.convergence_by_seed.items():
+        if records:
+            last = records[-1]
+            lines.append(f"| {seed} | {len(records)} | {last.bic:.4f} | "
+                         f"{last.fitness:.4f} | {last.nfe_real} |")
+        else:
+            lines.append(f"| {seed} | - | - | - | - |")
+    lines.append("")
+
+    path = out_dir / "mh_search_report.md"
+    path.write_text("\n".join(lines), encoding="utf-8")
+    written.append(path)
+
+    return written
+
+
+# ===========================================================================
+# Funcion principal de ejecucion
+# ===========================================================================
+
+def run_search(mode: str = "sa", iterations: int = DEFAULT_ITERATIONS,
+               restarts: int = DEFAULT_RESTARTS, t0: float = DEFAULT_T0,
+               cooling: float = DEFAULT_COOLING, alpha: float = DEFAULT_ALPHA,
+               stat_kind: str = "z", exempt: Tuple[str, ...] = (),
+               seed: int = DEFAULT_SEED, out_dir: str = "mh_search_full32_output",
+               max_vars: Optional[int] = DEFAULT_MAX_VARS,
+               validate_canonical: bool = True,
+               models: Optional[Tuple[str, ...]] = None,
+               no_cache: bool = False, show_top: int = 15,
+               upper_pool: Tuple[str, ...] = DEFAULT_UPPER_POOL,
+               lower_pool: Tuple[str, ...] = DEFAULT_LOWER_POOL,
+               mundlak_pool: Tuple[str, ...] = DEFAULT_MUNDLAK_POOL,
+               calib_samples: int = DEFAULT_CALIB_SAMPLES,
+               n_seeds: int = 1,
+               seed_list: Optional[Tuple[int, ...]] = None,
+               cache_flush_every: int = 0,
+               workers: int = 1) -> dict:
+    """Ejecuta la busqueda metaheuristica completa.
+
+    Retorna un diccionario con todos los resultados para que main() pueda
+    escribir salidas y mostrar consola.
+    """
     if models is None:
-        models = active_models()
+        models = ALL_MODEL_NAMES
+
+    t_global_start = time.perf_counter()
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    # NFE global acumulado.
+    nfe_global = NFECounter()
+
+    # Contexto de datos fijo (preparado una sola vez).
     ctx = prepare_fixed_data(
-        source=data_source,
-        drop_ids=wm.DROP_IDS,
+        source=DATA_URL,
+        drop_ids=DROP_IDS,
         upper_pool=upper_pool,
         lower_pool=lower_pool,
         mundlak_pool=mundlak_pool,
     )
-    pools = {"upper": upper_pool, "lower": lower_pool, "mundlak": mundlak_pool}
-    out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    if no_cache:
-        cache_file = out_dir / "mh_search_full32_cache_void.pkl"
-
-    config = SearchConfig(
-        mode=mode,
-        iterations=iterations,
-        restarts=restarts,
-        alpha=alpha,
-        stat_kind=stat_kind,
-        exempt=exempt,
-        seed=seed,
-        cache_file=Path(cache_file),
-        max_vars=max_vars,
-        workers=workers,
-    )
-
-    title = (
-        "Busqueda metaheuristica de especificaciones NB2 - "
-        "Washington Ex16-3 (TEST_Mario.py, 28 columnas RAW_COLUMNS, 5 modelos)"
-    )
-    print("=" * 100)
-    print(title.upper())
-    print("=" * 100)
-    print(
-        f"Datos: n = {ctx['n']} segmentos, rutas = {ctx['n_routes']}, "
-        f"Halton draws = {wm.N_DRAWS}, seed = {wm.SEED}"
-    )
-    print(f"Regla de significancia: p < {alpha} ({stat_kind.upper()}); "
-          f"parametros exentos: {exempt or 'ninguno'}")
+    print(f"Datos: n = {ctx.n} segmentos, rutas = {ctx.n_routes}, "
+          f"Halton draws = {N_DRAWS}, seed = {SEED_JAX}")
     print(f"Columnas elegibles (RAW_COLUMNS - ID/FREQ/ROUTE/LENGTH): {len(ELIGIBLE_COLUMNS)}")
+
+    # Detectar y reportar dispositivo JAX (CPU o GPU NVIDIA).
+    _jax_devices = jax.devices()
+    _jax_platform = ", ".join(sorted({d.platform.upper() for d in _jax_devices}))
+    config.jax_platform = _jax_platform
+    print(f"Dispositivo(s) JAX: {_jax_platform} ({len(_jax_devices)} device(s))")
+    if config.device == "gpu" and _jax_platform == "CPU":
+        print("ADVERTENCIA: se pidió --device gpu pero JAX solo ve CPU. "
+              "Verifique que CUDA / jax[cuda] esté instalado y la GPU sea visible.")
     print(f"Pools de busqueda: upper = {len(upper_pool)} vars; "
           f"lower = {len(lower_pool)} vars; mundlak = {len(mundlak_pool)} vars")
     print(f"Max vars por especificacion: {max_vars if max_vars else 'ilimitado'}")
-    print(f"Workers (hilos): {workers}")
-    print("Criterio de borde: sigma < 1e-4 => estimado como 0, p no definido, no significativo.")
-    print(f"Cache: {'desactivado' if no_cache else config.cache_file}")
-    print("=" * 100)
+    print(f"Workers (hilos): {workers} (JAX ejecuta secuencialmente)")
+    print(f"Criterio de borde: sigma < 1e-4 => estimado como 0, p no definido, no significativo.")
+    print(f"Cache: {'desactivado' if no_cache else out_path / 'spec_cache.pkl'}")
+    print("=" * 80)
 
-    # ══════════════════════════════════════════════════════════════════════════
-    # 1) Validacion inicial obligatoria de modelos canonicos
-    # ══════════════════════════════════════════════════════════════════════════
-    print("\n>>> Validacion de modelos canonicos (TEST_Mario.py, pools canonicos):")
-    cache = {} if no_cache else _load_cache(config.cache_file)
-    warm_fits: list = []
-    cache_lock = Lock()
-    canonical_results = {}
+    # Cache (persistencia por lotes, no por iteracion).
+    cache_path = out_path / "spec_cache.pkl"
+    cache = None if no_cache else SpecCache(cache_path, enabled=True,
+                                            flush_every=cache_flush_every)
+
+    # Generador de especificaciones (perezoso, sin listas gigantes).
+    generator = SpecGenerator(upper_pool=upper_pool, lower_pool=lower_pool,
+                              mundlak_pool=mundlak_pool, max_vars=max_vars,
+                              allowed_models=models, seed=seed)
+
+    # Evaluador JAX seguro (secuencial).
+    evaluator = JAXSafeEvaluator(ctx=ctx, cache=cache, nfe=nfe_global,
+                                 alpha=alpha, stat_kind=stat_kind,
+                                 exempt=exempt)
+
+    # Mutador con progreso garantizado.
+    mutator = Mutator(upper_pool=upper_pool, lower_pool=lower_pool,
+                      mundlak_pool=mundlak_pool, max_vars=max_vars,
+                      allowed_models=models, seed=seed)
+
+    # Validacion canonica obligatoria (usa pools canonicos de TEST_Mario).
+    canonical_results: List[CanonicalResult] = []
     if validate_canonical:
-        canonical_results = validate_canonical_models(
-            ctx, config, CANONICAL_UPPER_POOL, CANONICAL_LOWER_POOL, (),
-            cache, warm_fits, cache_lock,
-            models=models,
-        )
-        canon_ok = all(
-            r.converged and math.isfinite(r.lnL)
-            for r in canonical_results.values()
-        )
-        if not canon_ok:
-            print(
-                "\n  [ADVERTENCIA] Uno o más modelos canonicos no convergieron "
-                "(conv=0 o lnL no finito). La búsqueda combinatoria puede "
-                "producir resultados poco confiables. Revise los pools o alpha."
-            )
-        else:
-            print("\n  Todos los modelos canonicos convergieron correctamente.")
-    else:
-        print("  (validacion desactivada por --no-validate-canonical)")
+        validator = CanonicalValidator(ctx=ctx, alpha=alpha, stat_kind=stat_kind,
+                                       exempt=exempt, cache={},
+                                       nfe=NFECounter())
+        canonical_results = validator.validate(models=list(models))
+        print("\n=== Validacion de modelos canonicos (TEST_Mario) ===")
+        for c in canonical_results:
+            print(f"  {c.name:10s} lnL={c.lnL:10.4f} k={c.k:3d} "
+                  f"BIC={c.bic:10.4f} conv={c.conv} msg='{c.message[:60]}'")
+        print("================================================\n")
 
-    # ══════════════════════════════════════════════════════════════════════════
-    # 2) Busqueda sobre el espacio de especificaciones (5 modelos)
-    # ══════════════════════════════════════════════════════════════════════════
-    models_label = models if models else ALL_MODEL_NAMES
-    print(
-        f"\n>>> Modelos seleccionados: {', '.join(models_label)}"
-    )
-    if config.mode == "exhaustive":
-        print(
-            f"\n>>> Busqueda EXHAUSTIVA (grid search sobre {', '.join(models_label)} "
-            f"con max_vars={config.max_vars})"
-        )
-        best_feasible, best_overall, sa_evaluated = exhaustive_search(
-            ctx, pools, config, upper_pool, lower_pool, mundlak_pool,
-            cache_lock,
-            models=models,
-        )
-    elif config.mode == "sa":
-        print(
-            f"\n>>> Simulated Annealing: {config.iterations} iteraciones x "
-            f"{config.restarts} reinicios, T0 = {config.t0}, "
-            f"cooling = {config.cooling}"
-        )
-        best_feasible, best_overall, sa_evaluated = simulated_annealing(
-            ctx, pools, config, upper_pool, lower_pool, mundlak_pool,
-            cache_lock,
-            models=models,
-        )
-    else:
-        raise ValueError(f"Modo desconocido: {config.mode!r}. Usa 'sa' o 'exhaustive'.")
-
-    # Fusionar resultados canonicos y búsqueda
-    evaluated = {**canonical_results, **sa_evaluated}
-
-    # Mejores sobre TODO lo evaluado
-    best_feasible = None
-    best_overall = None
-    for r in evaluated.values():
-        if r.feasible and (best_feasible is None or r.bic < best_feasible.bic):
-            best_feasible = r
-        if best_overall is None or r.fitness < best_overall.fitness:
-            best_overall = r
-
-    cache = {} if no_cache else _load_cache(config.cache_file)
-
-    df = results_dataframe(evaluated)
-    params_df = parameters_longframe(evaluated)
-
-    print("\n" + "=" * 100)
-    print(f"TABLA COMPARATIVA GLOBAL ({len(df)} especificaciones evaluadas, ordenada por BIC)")
-    print("=" * 100)
-    show_cols = [
-        "rank", "spec", "model", "form", "random", "k", "total_vars", "lnL", "bic",
-        "delta_bic_vs_best_feasible", "n_significant", "n_insignificant",
-        "n_boundary", "converged", "feasible",
-    ]
-    show_cols = [c for c in show_cols if c in df.columns]
-    with pd.option_context("display.width", 300, "display.max_columns", 40):
-        print(df.head(show_top)[show_cols].to_string(index=False))
-    if len(df) > show_top:
-        print(f"... ({len(df) - show_top} especificaciones mas en el CSV/Markdown)")
-
-    # Resumen por modelo
-    print("\n" + "=" * 100)
-    print("RESUMEN POR MODELO (mejor BIC factible por modelo)")
-    print("=" * 100)
-    if len(df) and "model" in df.columns:
-        for model_name in sorted(
-            m for m in df["model"].dropna().unique()
-            if m and m not in ("", "ERROR")
-        ):
-            sub = df[df["model"] == model_name]
-            feas = sub[sub["feasible"]]
-            if len(feas):
-                best = feas.iloc[0]
-                print(
-                    f"  {model_name:12s}: mejor factible BIC={best['bic']:10.2f} "
-                    f"k={int(best['k'])} lnL={best['lnL']:10.4f} "
-                    f"spec={best['spec'][:60]}..."
-                )
-            else:
-                print(f"  {model_name:12s}: sin especificaciones factibles")
-
-    if best_feasible is not None:
-        print("\n>>> Mejor modelo factible global (todos los parametros significativos):")
-        print(
-            f"    {best_feasible.label}  BIC = {best_feasible.bic:.4f}  "
-            f"lnL = {best_feasible.lnL:.4f}  k = {best_feasible.k}"
-        )
-    else:
-        print("\n>>> No se encontro ninguna especificacion factible con "
-              "todos los parametros significativos.")
-
-    paths = write_outputs(df, params_df, out_dir, title=title)
-    print(f"\nSalidas escritas en {out_dir}:")
-    for name, p in paths.items():
-        print(f"  - {name}: {p}")
-
-    return dict(
-        ctx=ctx,
-        config=config,
-        evaluated=evaluated,
-        results=df,
-        params=params_df,
-        best_feasible=best_feasible,
-        best_overall=best_overall,
-        paths=paths,
-        canonical_results=canonical_results,
+    # Configuracion de busqueda unificada.
+    search_config = SearchConfig(
+        mode=mode, iterations=iterations, restarts=restarts, t0=t0,
+        cooling=cooling, alpha=alpha, stat_kind=stat_kind, exempt=exempt,
+        seed=seed, out_dir=out_dir, max_vars=max_vars,
+        validate_canonical=validate_canonical, models=models,
+        no_cache=no_cache, show_top=show_top, upper_pool=upper_pool,
+        lower_pool=lower_pool, mundlak_pool=mundlak_pool,
+        calib_samples=calib_samples, n_seeds=n_seeds, seed_list=seed_list,
+        cache_flush_every=cache_flush_every, workers=workers,
     )
 
+    # Orquestador multi-semilla.
+    orchestrator = MultiSeedOrchestrator(search_config, generator, evaluator,
+                                         mutator=mutator,
+                                         upper_pool=upper_pool,
+                                         lower_pool=lower_pool,
+                                         mundlak_pool=mundlak_pool)
+    summary, runs = orchestrator.run()
 
-def main(argv: list[str] | None = None) -> int:
+    # Ajustar nfe_global con lo acumulado por el evaluador.
+    nfe_global.real_evaluations = evaluator.nfe.real_evaluations
+    nfe_global.cache_hits = evaluator.nfe.cache_hits
+
+    # Escritura de salidas.
+    csv_paths = write_csv_outputs(out_path, summary, runs, canonical_results,
+                                  config=search_config, nfe_global=nfe_global)
+    md_paths = write_markdown_outputs(out_path, summary, runs,
+                                      canonical_results, config=search_config,
+                                      nfe_global=nfe_global)
+
+    # Flush final de cache.
+    if cache is not None:
+        cache.close()
+
+    elapsed_total = time.perf_counter() - t_global_start
+
+    # Reporte en consola.
+    print("\n=== Busqueda completada ===")
+    print(f"Modo: {mode} | Semillas: {', '.join(str(s) for s in search_config.seed_list)}")
+    print(f"Mejor BIC overall: {summary.best_overall_bic:.4f}")
+    print(f"Mediana BIC: {summary.median_bic:.4f} | IQR: ({summary.iqr_bic[0]:.4f}, {summary.iqr_bic[1]:.4f})")
+    print(f"Peor BIC: {summary.worst_bic:.4f}")
+    print(f"NFE reales: {nfe_global.real_evaluations} | Cache hits: {nfe_global.cache_hits} | Hit rate: {nfe_global.hit_rate:.3f}")
+    print(f"Tiempo total: {elapsed_total:.2f} s")
+    print(f"Salidas en: {out_path.resolve()}")
+    for p in csv_paths + md_paths:
+        print(f"  - {p}")
+    print("=========================\n")
+
+    return {
+        "summary": summary,
+        "runs": runs,
+        "canonical_results": canonical_results,
+        "nfe_global": nfe_global,
+        "csv_paths": csv_paths,
+        "md_paths": md_paths,
+        "out_dir": out_path,
+        "elapsed_seconds": elapsed_total,
+        "config": search_config,
+    }
+
+
+# ===========================================================================
+# CLI
+# ===========================================================================
+
+def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Busqueda metaheuristica de especificaciones NB2 "
         "compatible con TEST_Mario.py, con espacio de busqueda de las 28 "
         "columnas elegibles de RAW_COLUMNS y los 5 modelos canonicos."
+        "\n\nMejoras (refactor senior investigador): "
+        "temperatura SA auto-calibrada, contador NFE, penalidad graduada, "
+        "cache por lotes, ejecucion JAX segura, multi-semilla, curvas de "
+        "convergencia, mutacion con progreso garantizado."
     )
-    parser.add_argument("--data", default=wm.DATA_URL, help="URL o ruta del archivo de datos")
+    parser.add_argument("--data", default=DATA_URL, help="URL o ruta del archivo de datos")
     parser.add_argument("--out-dir", default="mh_search_full32_output", help="Directorio de salidas")
-    parser.add_argument("--mode", choices=["sa", "exhaustive"], default="sa",
-                        help="Modo de busqueda: 'sa' (por defecto) o 'exhaustive'")
-    parser.add_argument("--iterations", type=int, default=40, help="Iteraciones de SA por reinicio")
-    parser.add_argument("--restarts", type=int, default=2, help="Numero de reinicios")
-    parser.add_argument("--t0", type=float, default=20.0, help="Temperatura inicial")
-    parser.add_argument("--cooling", type=float, default=0.95, help="Factor de enfriamiento geometrico")
-    parser.add_argument("--alpha", type=float, default=DEFAULT_ALPHA, help="Umbral de significancia")
+    parser.add_argument("--mode", choices=["sa", "exhaustive"], default=DEFAULT_MODE,
+                        help="Modo de busqueda: 'sa' o 'exhaustive' (por defecto: exhaustive)")
+    parser.add_argument("--iterations", type=int, default=DEFAULT_ITERATIONS,
+                        help="Iteraciones de SA por reinicio")
+    parser.add_argument("--restarts", type=int, default=DEFAULT_RESTARTS,
+                        help="Numero de reinicios")
+    parser.add_argument("--t0", type=float, default=DEFAULT_T0,
+                        help="Temperatura inicial (0 => auto-calibrar desde muestras de Delta-fitness)")
+    parser.add_argument("--cooling", type=float, default=DEFAULT_COOLING,
+                        help="Factor de enfriamiento geometrico")
+    parser.add_argument("--alpha", type=float, default=DEFAULT_ALPHA,
+                        help="Umbral de significancia")
     parser.add_argument("--stat-kind", choices=["z", "t"], default="z",
                         help="'z': normal estandar; 't': t de Student df=n-k")
-    parser.add_argument("--exempt", nargs="*", default=[], help="Parametros exentos de significancia")
-    parser.add_argument("--seed", type=int, default=20261211, help="Semilla de la busqueda")
-    parser.add_argument("--no-cache", action="store_true", help="Desactivar el cache de especificaciones")
-    parser.add_argument("--show-top", type=int, default=15, help="Filas a mostrar en consola")
+    parser.add_argument("--exempt", nargs="*", default=[],
+                        help="Parametros exentos de significancia")
+    parser.add_argument("--seed", type=int, default=DEFAULT_SEED,
+                        help="Semilla base de la busqueda")
+    parser.add_argument("--n-seeds", type=int, default=1,
+                        help="Numero de corridas multi-semilla (SA)")
+    parser.add_argument("--seed-list", nargs="*", type=int, default=None,
+                        help="Lista explicitas de semillas (sobrescribe --n-seeds)")
+    parser.add_argument("--no-cache", action="store_true",
+                        help="Desactivar el cache de especificaciones")
+    parser.add_argument("--show-top", type=int, default=15,
+                        help="Filas a mostrar en consola")
     parser.add_argument("--upper", nargs="*", default=list(DEFAULT_UPPER_POOL),
                         help="Pool nivel A (columnas elegibles de RAW_COLUMNS)")
     parser.add_argument("--lower", nargs="*", default=list(DEFAULT_LOWER_POOL),
@@ -1524,40 +1862,72 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mundlak", nargs="*", default=list(DEFAULT_MUNDLAK_POOL),
                         help="Pool Mundlak (columnas elegibles de RAW_COLUMNS)")
     parser.add_argument("--max-vars", type=int, default=DEFAULT_MAX_VARS,
-                        help="Maximo numero de variables upper+lower+mundlak_vars por especificacion "
+                        help=f"Maximo numero de variables upper+lower+mundlak_vars por especificacion "
                              f"(default={DEFAULT_MAX_VARS}). Usa 0 para ilimitado.")
     parser.add_argument("--workers", type=int, default=1,
-                        help="Numero de hilos para paralelismo (macOS seguro). Default=1.")
+                        help="Mantenido por compatibilidad CLI (no se usa ThreadPoolExecutor sobre JAX)")
+    parser.add_argument("--device", choices=["auto", "gpu", "cpu"], default=DEFAULT_DEVICE,
+                        help=f"Dispositivo JAX: auto (detectar), gpu (forzar NVIDIA), cpu. "
+                             f"(por defecto: {DEFAULT_DEVICE}). Si se pide gpu y solo hay CPU, "
+                             "el proceso se reinicia para que JAX relea JAX_PLATFORMS.")
     parser.add_argument("--no-validate-canonical", action="store_true",
                         help="Saltar la validacion obligatoria de modelos canonicos")
     parser.add_argument("--models", nargs="*", default=None,
                         choices=ALL_MODEL_NAMES,
                         help="Modelos a ejecutar (por defecto todos: "
                              f"{', '.join(ALL_MODEL_NAMES)}). Ej: --models FLAT RE_ELAST")
+    parser.add_argument("--calib-samples", type=int, default=DEFAULT_CALIB_SAMPLES,
+                        help="Numero de muestras para calibracion de temperatura SA")
+    parser.add_argument("--cache-flush-every", type=int, default=0,
+                        help="Flush del cache cada N evaluaciones reales (0 => solo al cierre)")
+
     args = parser.parse_args(argv)
 
+    # Configurar dispositivo JAX antes de que run_search use wm/jax.
+    # Como wm (y por tanto jax) ya se importó al nivel del módulo, si el usuario
+    # pide un dispositivo distinto al que JAX detectó por defecto, reiniciamos
+    # el proceso para que JAX relea JAX_PLATFORMS al importar.
+    if args.device != "auto":
+        current_platform = os.environ.get("JAX_PLATFORMS", "")
+        if current_platform != args.device:
+            os.environ["JAX_PLATFORMS"] = args.device
+            os.execv(sys.executable, [sys.executable] + sys.argv)
+
     max_vars = None if args.max_vars == 0 else args.max_vars
+
+    seed_list: Optional[Tuple[int, ...]] = None
+    if args.seed_list is not None:
+        seed_list = tuple(args.seed_list)
+    elif args.n_seeds > 1:
+        base_rng = random.Random(args.seed)
+        seed_list = tuple(base_rng.randint(0, 2**31 - 1) for _ in range(args.n_seeds))
+    else:
+        seed_list = (args.seed,)
 
     run_search(
         mode=args.mode,
         iterations=args.iterations,
         restarts=args.restarts,
+        t0=args.t0,
+        cooling=args.cooling,
         alpha=args.alpha,
         stat_kind=args.stat_kind,
         exempt=tuple(args.exempt),
         seed=args.seed,
         out_dir=args.out_dir,
-        cache_file=(args.out_dir + "/mh_search_full32_cache.pkl" if not args.no_cache else None),
+        max_vars=max_vars,
+        validate_canonical=not args.no_validate_canonical,
+        models=tuple(args.models) if args.models is not None else None,
         no_cache=args.no_cache,
-        data_source=args.data,
+        show_top=args.show_top,
         upper_pool=tuple(args.upper),
         lower_pool=tuple(args.lower),
         mundlak_pool=tuple(args.mundlak),
-        max_vars=max_vars,
+        calib_samples=args.calib_samples,
+        n_seeds=args.n_seeds,
+        seed_list=seed_list,
+        cache_flush_every=args.cache_flush_every,
         workers=args.workers,
-        show_top=args.show_top,
-        validate_canonical=not args.no_validate_canonical,
-        models=tuple(args.models) if args.models else None,
     )
     return 0
 
