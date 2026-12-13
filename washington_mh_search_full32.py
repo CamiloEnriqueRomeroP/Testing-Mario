@@ -111,7 +111,7 @@ DEFAULT_CALIB_SAMPLES: int = 30
 DEFAULT_MAX_VARS: int = 3          # 3 variables por especificacion
 DEFAULT_T0: float = 0.0            # 0 => auto-calibrar
 DEFAULT_MODE: str = "exhaustive"   # modo exhaustivo por defecto
-DEFAULT_DEVICE: str = "gpu"        # GPU por defecto (servidor NVIDIA)
+DEFAULT_DEVICE: str = "cuda"       # backend JAX por defecto (cuda para NVIDIA GPU)
 
 # Columnas NO elegibles como regresores: ID, FREQ, ROUTE, LENGTH.
 _NON_ELIGIBLE = {"ID", "FREQ", "ROUTE", "LENGTH"}
@@ -1866,10 +1866,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                              f"(default={DEFAULT_MAX_VARS}). Usa 0 para ilimitado.")
     parser.add_argument("--workers", type=int, default=1,
                         help="Mantenido por compatibilidad CLI (no se usa ThreadPoolExecutor sobre JAX)")
-    parser.add_argument("--device", choices=["auto", "gpu", "cpu"], default=DEFAULT_DEVICE,
-                        help=f"Dispositivo JAX: auto (detectar), gpu (forzar NVIDIA), cpu. "
-                             f"(por defecto: {DEFAULT_DEVICE}). Si se pide gpu y solo hay CPU, "
-                             "el proceso se reinicia para que JAX relea JAX_PLATFORMS.")
+    parser.add_argument("--device", choices=["auto", "gpu", "cuda", "cpu"], default=DEFAULT_DEVICE,
+                        help=f"Dispositivo JAX: auto (detectar), gpu (alias de cuda para NVIDIA), "
+                             f"cuda (NVIDIA GPU), cpu. (por defecto: {DEFAULT_DEVICE}). Si se pide "
+                             "gpu/cuda y no hay GPU disponible, se hace fallback a CPU con advertencia.")
     parser.add_argument("--no-validate-canonical", action="store_true",
                         help="Saltar la validacion obligatoria de modelos canonicos")
     parser.add_argument("--models", nargs="*", default=None,
@@ -1887,11 +1887,30 @@ def main(argv: Optional[list[str]] = None) -> int:
     # Como wm (y por tanto jax) ya se importó al nivel del módulo, si el usuario
     # pide un dispositivo distinto al que JAX detectó por defecto, reiniciamos
     # el proceso para que JAX relea JAX_PLATFORMS al importar.
+    #
+    # Mapeo: "gpu" es un alias de usuario; JAX espera "cuda" para NVIDIA.
+    _device_map = {"gpu": "cuda", "cuda": "cuda", "cpu": "cpu"}
+    _requested = _device_map.get(args.device, args.device)
+
     if args.device != "auto":
         current_platform = os.environ.get("JAX_PLATFORMS", "")
-        if current_platform != args.device:
-            os.environ["JAX_PLATFORMS"] = args.device
-            os.execv(sys.executable, [sys.executable] + sys.argv)
+        if current_platform != _requested:
+            # Verificar que el backend solicitado esté disponible antes de reiniciar.
+            _available = set()
+            try:
+                for _b in jax.backend_backends():
+                    _available.add(_b.platform.lower())
+            except Exception:
+                pass
+            if _requested not in _available and _available:
+                print(f"ADVERTENCIA: se pidió --device {args.device} ({_requested}) pero el "
+                      f"backend no está disponible. Backends detectados: {sorted(_available)}. "
+                      "Usando detección automática (auto).")
+                args.device = "auto"
+                _requested = None
+            else:
+                os.environ["JAX_PLATFORMS"] = _requested
+                os.execv(sys.executable, [sys.executable] + sys.argv)
 
     max_vars = None if args.max_vars == 0 else args.max_vars
 
