@@ -90,6 +90,31 @@ def _detect_jax_backends() -> set[str]:
 
 _JAX_AVAILABLE_BACKENDS: set[str] = _detect_jax_backends()
 
+# ═════════════════════════════════════════════════════════════════════════════
+# Selección automática de dispositivo JAX (CUDA primero, CPU como fallback).
+# ═════════════════════════════════════════════════════════════════════════════
+def _select_jax_device(requested: str) -> str:
+    """Selecciona el dispositivo JAX a usar.
+
+    - Si requested == 'cuda' y CUDA está disponible: devuelve 'cuda'.
+    - Si requested == 'cuda' y CUDA NO está disponible: devuelve 'cpu' (fallback).
+    - Si requested == 'cpu': devuelve 'cpu'.
+    - Si requested == 'auto': devuelve 'cuda' si está disponible, si no 'cpu'.
+    """
+    if requested == "cuda" and "cuda" in _JAX_AVAILABLE_BACKENDS:
+        return "cuda"
+    if requested == "cuda" and "cuda" not in _JAX_AVAILABLE_BACKENDS:
+        # Fallback silencioso a CPU cuando no hay GPU NVIDIA.
+        return "cpu"
+    if requested == "cpu":
+        return "cpu"
+    # auto: preferir CUDA si existe, si no CPU.
+    return "cuda" if "cuda" in _JAX_AVAILABLE_BACKENDS else "cpu"
+
+# Dispositivo efectivo que se usará (resuelto al importar el módulo).
+_JAX_DEVICE: str = _select_jax_device("cuda")
+
+
 # ---------------------------------------------------------------------------
 # TEST_Mario se carga solo lectura (nunca se modifica).
 # ---------------------------------------------------------------------------
@@ -1608,7 +1633,7 @@ def write_markdown_outputs(out_dir: Path, summary: SearchSummary,
     lines.append("# Busqueda Metaheuristica NB2 - Washington (Refactorizada)")
     lines.append("")
     lines.append(f"- Fecha: {datetime.now(timezone.utc).isoformat()}")
-    lines.append(f"- Dispositivo JAX: `{config.jax_platform}` (solicitado: `{config.device}`)")
+    lines.append(f"- Dispositivo JAX: `{config.jax_platform}` (solicitado: `{config.device}`, efectivo: `{_JAX_DEVICE}`)")
     lines.append(f"- Modo: `{config.mode}`")
     lines.append(f"- Semillas: `{', '.join(str(s) for s in config.seed_list)}`")
     lines.append(f"- Numero de corridas: `{config.n_seeds}`")
@@ -1710,7 +1735,8 @@ def run_search(mode: str = "sa", iterations: int = DEFAULT_ITERATIONS,
                n_seeds: int = 1,
                seed_list: Optional[Tuple[int, ...]] = None,
                cache_flush_every: int = 0,
-               workers: int = 1) -> dict:
+               workers: int = 1,
+               device: str = DEFAULT_DEVICE) -> dict:
     """Ejecuta la busqueda metaheuristica completa.
 
     Retorna un diccionario con todos los resultados para que main() pueda
@@ -1738,15 +1764,17 @@ def run_search(mode: str = "sa", iterations: int = DEFAULT_ITERATIONS,
           f"Halton draws = {N_DRAWS}, seed = {SEED_JAX}")
     print(f"Columnas elegibles (RAW_COLUMNS - ID/FREQ/ROUTE/LENGTH): {len(ELIGIBLE_COLUMNS)}")
 
-    # Detectar y reportar dispositivo JAX (CPU o GPU NVIDIA).
+    # Reportar dispositivo JAX (CUDA primero, CPU como fallback).
+    # La selección ya se resolvió al importar el módulo (_JAX_DEVICE).
     _jax_devices = jax.devices()
     _jax_platform = ", ".join(sorted({d.platform.upper() for d in _jax_devices}))
     config.jax_platform = _jax_platform
     print(f"Dispositivo(s) JAX: {_jax_platform} ({len(_jax_devices)} device(s))")
     print(f"Backends JAX disponibles: {sorted(_JAX_AVAILABLE_BACKENDS) if _JAX_AVAILABLE_BACKENDS else '(ninguno detectado)'}")
-    if config.device != "auto" and _jax_platform.upper() != config.device.upper():
-        print(f"ADVERTENCIA: se pidió --device {config.device} pero JAX está usando "
-              f"{_jax_platform}. Verifique que el backend correspondiente esté instalado.")
+    print(f"Dispositivo efectivo: {_JAX_DEVICE.upper()} (solicitado: {device})")
+    if device != "auto" and _JAX_DEVICE != device:
+        print(f"ADVERTENCIA: se pidió --device {device} pero no está disponible. "
+              f"Usando {_JAX_DEVICE.upper()} automáticamente.")
     print(f"Pools de busqueda: upper = {len(upper_pool)} vars; "
           f"lower = {len(lower_pool)} vars; mundlak = {len(mundlak_pool)} vars")
     print(f"Max vars por especificacion: {max_vars if max_vars else 'ilimitado'}")
@@ -1798,7 +1826,9 @@ def run_search(mode: str = "sa", iterations: int = DEFAULT_ITERATIONS,
         lower_pool=lower_pool, mundlak_pool=mundlak_pool,
         calib_samples=calib_samples, n_seeds=n_seeds, seed_list=seed_list,
         cache_flush_every=cache_flush_every, workers=workers,
+        device=device,
     )
+    search_config.jax_platform = _JAX_DEVICE
 
     # Orquestador multi-semilla.
     orchestrator = MultiSeedOrchestrator(search_config, generator, evaluator,
@@ -1921,27 +1951,15 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     args = parser.parse_args(argv)
 
-    # Configurar dispositivo JAX antes de que run_search use wm/jax.
-    # Configurar dispositivo JAX antes de que run_search use wm/jax.
-    #
-    # Mapeo: "gpu" es un alias de usuario; JAX espera "cuda" para NVIDIA.
+    # Configurar dispositivo JAX para el reporte.
+    # La selección real (CUDA primero, CPU como fallback) ya se resolvió
+    # al importar el módulo en _JAX_DEVICE. Aquí solo informamos al usuario.
     _device_map = {"gpu": "cuda", "cuda": "cuda", "cpu": "cpu"}
     _requested = _device_map.get(args.device, args.device)
 
-    if args.device != "auto":
-        current_platform = os.environ.get("JAX_PLATFORMS", "")
-        if current_platform != _requested:
-            # Verificar que el backend solicitado esté disponible antes de reiniciar.
-            _available = _JAX_AVAILABLE_BACKENDS
-            if _requested not in _available and _available:
-                print(f"ADVERTENCIA: se pidió --device {args.device} ({_requested}) pero el "
-                      f"backend no está disponible. Backends detectados: {sorted(_available)}. "
-                      "Usando detección automática (auto).")
-                args.device = "auto"
-                _requested = None
-            else:
-                os.environ["JAX_PLATFORMS"] = _requested
-                os.execv(sys.executable, [sys.executable] + sys.argv)
+    if args.device != "auto" and _requested != _JAX_DEVICE:
+        print(f"ADVERTENCIA: se pidió --device {args.device} ({_requested}) pero "
+              f"no está disponible. Usando {_JAX_DEVICE.upper()} automáticamente.")
 
     max_vars = None if args.max_vars == 0 else args.max_vars
 
@@ -1978,6 +1996,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         seed_list=seed_list,
         cache_flush_every=args.cache_flush_every,
         workers=args.workers,
+        device=args.device,
     )
     return 0
 
