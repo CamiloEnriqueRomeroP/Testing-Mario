@@ -51,7 +51,44 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Saneamiento de JAX_PLATFORMS (DEBE ir ANTES de import jax).
+# ---------------------------------------------------------------------------
+# Algunos entornos (clusters HPC, servidores con ROCm, etc.) exportan
+# JAX_PLATFORMS=rocm, que JAX no soporta (solo cpu/tpu/cuda). Si se deja así,
+# JAX intenta inicializar ROCm en la primera operación y falla con:
+#   "Backend 'rocm' is not in the list of known backends: ['cpu', 'tpu', 'cuda']."
+# Este bloque detecta y corrige un valor inválido antes de que JAX lo lea.
+# ═════════════════════════════════════════════════════════════════════════════
+
+_JAX_VALID_BACKENDS = {"cpu", "cuda", "tpu"}
+_jax_platforms_env = os.environ.get("JAX_PLATFORMS", "").strip().lower()
+
+if _jax_platforms_env and _jax_platforms_env not in _JAX_VALID_BACKENDS:
+    # Valor inválido (ej. "rocm"): descartar y dejar que JAX auto-detecte.
+    print(f"ADVERTENCIA: JAX_PLATFORMS='{_jax_platforms_env}' no es un backend "
+          f"válido de JAX. Validos: {sorted(_JAX_VALID_BACKENDS)}. "
+          f"Descartando y usando detección automática.", file=sys.stderr)
+    os.environ.pop("JAX_PLATFORMS", None)
+
 import jax
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Detección de backends JAX disponibles (reportado en tiempo de ejecución).
+# ═════════════════════════════════════════════════════════════════════════════
+def _detect_jax_backends() -> set[str]:
+    """Devuelve el set de plataformas JAX disponibles (ej. {'cpu', 'cuda'}).
+
+    Usa jax.devices() (que inicializa backends) en lugar de
+    jax.backend_backends() (que puede estar vacío en tiempo de importación).
+    """
+    try:
+        return {d.platform.lower() for d in jax.devices()}
+    except Exception:
+        return set()
+
+_JAX_AVAILABLE_BACKENDS: set[str] = _detect_jax_backends()
 
 # ---------------------------------------------------------------------------
 # TEST_Mario se carga solo lectura (nunca se modifica).
@@ -1706,9 +1743,10 @@ def run_search(mode: str = "sa", iterations: int = DEFAULT_ITERATIONS,
     _jax_platform = ", ".join(sorted({d.platform.upper() for d in _jax_devices}))
     config.jax_platform = _jax_platform
     print(f"Dispositivo(s) JAX: {_jax_platform} ({len(_jax_devices)} device(s))")
-    if config.device == "gpu" and _jax_platform == "CPU":
-        print("ADVERTENCIA: se pidió --device gpu pero JAX solo ve CPU. "
-              "Verifique que CUDA / jax[cuda] esté instalado y la GPU sea visible.")
+    print(f"Backends JAX disponibles: {sorted(_JAX_AVAILABLE_BACKENDS) if _JAX_AVAILABLE_BACKENDS else '(ninguno detectado)'}")
+    if config.device != "auto" and _jax_platform.upper() != config.device.upper():
+        print(f"ADVERTENCIA: se pidió --device {config.device} pero JAX está usando "
+              f"{_jax_platform}. Verifique que el backend correspondiente esté instalado.")
     print(f"Pools de busqueda: upper = {len(upper_pool)} vars; "
           f"lower = {len(lower_pool)} vars; mundlak = {len(mundlak_pool)} vars")
     print(f"Max vars por especificacion: {max_vars if max_vars else 'ilimitado'}")
@@ -1884,9 +1922,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     # Configurar dispositivo JAX antes de que run_search use wm/jax.
-    # Como wm (y por tanto jax) ya se importó al nivel del módulo, si el usuario
-    # pide un dispositivo distinto al que JAX detectó por defecto, reiniciamos
-    # el proceso para que JAX relea JAX_PLATFORMS al importar.
+    # Configurar dispositivo JAX antes de que run_search use wm/jax.
     #
     # Mapeo: "gpu" es un alias de usuario; JAX espera "cuda" para NVIDIA.
     _device_map = {"gpu": "cuda", "cuda": "cuda", "cpu": "cpu"}
@@ -1896,12 +1932,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         current_platform = os.environ.get("JAX_PLATFORMS", "")
         if current_platform != _requested:
             # Verificar que el backend solicitado esté disponible antes de reiniciar.
-            _available = set()
-            try:
-                for _b in jax.backend_backends():
-                    _available.add(_b.platform.lower())
-            except Exception:
-                pass
+            _available = _JAX_AVAILABLE_BACKENDS
             if _requested not in _available and _available:
                 print(f"ADVERTENCIA: se pidió --device {args.device} ({_requested}) pero el "
                       f"backend no está disponible. Backends detectados: {sorted(_available)}. "
